@@ -157,7 +157,9 @@ class ContentViewModel: ObservableObject {
     private var modelDownloadLastProgressUIUpdateTime: [String: Date] = [:]
     private var pendingModelLoadAfterDownload: String?
     private var pendingModelLoadIsRepair = false
-    private var activeSourceAudioAccessURL: URL?
+    private var activeSourceAudioAccess: MediaImportService.Source?
+    private var projectMovieTask: Task<Void, Never>?
+    private var pendingDrop: (urls: [URL?], loads: [Progress], remaining: Int)?
     private var activeAudioImportID: UUID?
     private var audioImportSnapshot: ProjectSnapshot?
     private var audioImportTask: Task<PreparedAudioImport, Error>?
@@ -171,8 +173,11 @@ class ContentViewModel: ObservableObject {
     private let audioImportPreparer: AudioImportPreparer
     private var lastSavedProjectSnapshot: ProjectSnapshot?
     private var isConfirmingUnsavedChanges = false
+    private var isResettingProject = false
+    @Published private(set) var projectRecovery: ProjectDraftRecovery?
     weak var subtitleUndoManager: UndoManager?
     private var playbackSegmentEnd: TimeInterval?
+    @Published private(set) var repeatingSegment: Range<TimeInterval>?
     private var speakerReanalysisBackup: (before: SubtitleEditSnapshot, after: SubtitleEditSnapshot)?
 
     var localProjectStorageURL: URL { projectStore.rootURL }
@@ -213,6 +218,13 @@ class ContentViewModel: ObservableObject {
 
     var hasActiveAudioProcessingTaskForTesting: Bool {
         waveformProcessingTask != nil || normalizationTask != nil
+    }
+
+    var projectMovieTaskForTesting: Task<Void, Never>? { projectMovieTask }
+
+    func waitForProjectAudioForTesting() async {
+        await projectMovieTask?.value
+        await waveformProcessingTask?.value
     }
 
     func setModelLoadTaskForTesting(_ task: Task<Void, Never>) {
@@ -338,9 +350,20 @@ class ContentViewModel: ObservableObject {
     @Published var currentLoadedModel: String = ""
 
     // Model 및 전사 관련 상태
-    @Published var transcriptionState = TranscriptionState()
+    @Published var transcriptionState = TranscriptionState() {
+        didSet { scheduleProjectRecovery() }
+    }
     let modelManagementState = ModelManagementState()
-    @Published var audioState = AudioState()
+    @Published var audioState = AudioState() {
+        didSet {
+            if audioState.isTranscribing != oldValue.isTranscribing ||
+                audioState.audioFileName != oldValue.audioFileName ||
+                audioState.sourceAudioURL != oldValue.sourceAudioURL ||
+                audioState.sourceAudioBookmarkData != oldValue.sourceAudioBookmarkData {
+                scheduleProjectRecovery()
+            }
+        }
+    }
     @Published var uiState = UIState()
     @Published var projectLibraryState = ProjectLibraryState()
 
@@ -349,9 +372,12 @@ class ContentViewModel: ObservableObject {
 
     /// Export 진행 여부
     @Published var isExporting: Bool = false
-    @Published var selectedExportFileType: SubtitleFileType = .srt
+    @Published private(set) var exportPreview: SubtitleExportPlan?
+    @Published var exportFrameRateInputIsInvalid = false
     @Published var batchQueue: [BatchImportItem] = []
     @Published var currentBatchIndex: Int?
+    @Published private(set) var batchProgress: BatchTranscriptionProgress?
+    @Published private var batchTask: Task<Void, Never>?
 
     @Published var audioPlayer: AVAudioPlayer?
     @Published var normalizedVolumeFactor: Float = 1.0
@@ -381,10 +407,13 @@ class ContentViewModel: ObservableObject {
         true
     @AppStorage("enableSpecialCharacters") var enableSpecialCharacters: Bool =
         false
-    @AppStorage("enableWordTimestamp") var enableWordTimestamp: Bool =
-        false
+    @AppStorage("enableWordTimestamp") var enableWordTimestamp: Bool = false {
+        willSet { if newValue != enableWordTimestamp { objectWillChange.send() } }
+    }
     @AppStorage("enableSpeakerDiarization") var enableSpeakerDiarization: Bool = false
-    @AppStorage("speakerDiarizationSpeakerCount") var speakerDiarizationSpeakerCount: Int = 0
+    @AppStorage("speakerDiarizationSpeakerCount") var speakerDiarizationSpeakerCount: Int = 0 {
+        didSet { scheduleProjectRecovery() }
+    }
     @AppStorage("temperatureStart") var temperatureStart: Double = 0.0
     @AppStorage("fallbackCount") var fallbackCount: Double = 5.0
     @AppStorage("sampleLength") var sampleLength: Int = 224
@@ -397,10 +426,25 @@ class ContentViewModel: ObservableObject {
     @AppStorage("enableDecoderPreview") var enableDecoderPreview: Bool = true
 
     // Export 전용 설정
-    @AppStorage("frameRate") var frameRate: Double = 30.0
-    @AppStorage("includeSpeakerLabelsInExport") var includeSpeakerLabelsInExport: Bool = true
-    @AppStorage("selectedExportPreset") private var selectedExportPresetRaw: String =
-        SubtitleExportPreset.general.rawValue
+    // AppStorage in an ObservableObject does not publish changes to the review sheet itself.
+    @AppStorage("selectedExportFileType") var selectedExportFileType: SubtitleFileType = .srt {
+        willSet { if newValue != selectedExportFileType { objectWillChange.send() } }
+    }
+    @AppStorage("frameRate") var frameRate: Double = 30.0 {
+        willSet { if newValue != frameRate { objectWillChange.send() } }
+        didSet { if oldValue != frameRate { scheduleProjectRecovery() } }
+    }
+    @AppStorage("includeSpeakerLabelsInExport") var includeSpeakerLabelsInExport: Bool = true {
+        willSet { if newValue != includeSpeakerLabelsInExport { objectWillChange.send() } }
+        didSet { if oldValue != includeSpeakerLabelsInExport { scheduleProjectRecovery() } }
+    }
+    @AppStorage("selectedExportPreset") private var selectedExportPresetRaw = SubtitleExportPreset.general.rawValue {
+        willSet { if newValue != selectedExportPresetRaw { objectWillChange.send() } }
+        didSet { if oldValue != selectedExportPresetRaw { scheduleProjectRecovery() } }
+    }
+    @AppStorage("revealExportInFinder") var revealExportInFinder = false {
+        willSet { if newValue != revealExportInFinder { objectWillChange.send() } }
+    }
     @AppStorage("hasSeenFirstRunGuide") var hasSeenFirstRunGuide: Bool = false
     @AppStorage("speakerDiarizationModelManifestVersion")
     private var speakerDiarizationModelManifestVersion: Int = 0
@@ -430,8 +474,9 @@ class ContentViewModel: ObservableObject {
 
     var isTranscriptionBusy: Bool { transcribeTask != nil }
     var isSpeakerDiarizationBusy: Bool { speakerDiarizationTask != nil }
+    var isBatchTranscribing: Bool { batchTask != nil }
     var canChangeModel: Bool {
-        !audioState.isTranscribing && !isTranscriptionBusy && !isSpeakerDiarizationBusy &&
+        !isBatchTranscribing && !audioState.isTranscribing && !isTranscriptionBusy && !isSpeakerDiarizationBusy &&
             !isLoadingModel && !isReleasingModel && modelLoadTask == nil
     }
     var canPlayImportedAudio: Bool {
@@ -464,7 +509,7 @@ class ContentViewModel: ObservableObject {
     func resolveUnsavedProjectChanges(_ decision: UnsavedProjectDecision) -> Bool {
         switch decision {
         case .save: return saveCurrentProject() != nil
-        case .discard: return true
+        case .discard: return projectRecovery?.clearCurrentDraft() ?? true
         case .cancel: return false
         }
     }
@@ -742,7 +787,7 @@ class ContentViewModel: ObservableObject {
         uiState.userMessage = nil
     }
 
-    private func showUserMessage(
+    func showUserMessage(
         _ kind: UserMessage.Kind,
         title: String,
         detail: String? = nil,
@@ -801,6 +846,71 @@ class ContentViewModel: ObservableObject {
             title: "Export Preset Applied",
             detail: "\(selectedExportPreset.displayName) · \(String(format: "%.2f fps", frameRate))"
         )
+    }
+
+    // MARK: - Draft Recovery
+
+    /// Only the live workspace opts in. Constructing a view model never reads or writes drafts.
+    func enableProjectRecovery() {
+        guard projectRecovery == nil else { return }
+#if DEBUG
+        let environment = ProcessInfo.processInfo.environment
+        guard !Self.isUITesting, !Self.launchArguments.contains(UITestArgument.modelReadinessFixture),
+              environment["XCTestConfigurationFilePath"] == nil,
+              environment["XCODE_RUNNING_FOR_PREVIEWS"] != "1" else { return }
+#endif
+        projectRecovery = ProjectDraftRecovery(
+            projectRoot: projectStore.rootURL,
+            capture: { [weak self] id in self?.makeProjectDraft(id: id) },
+            report: { [weak self] failure in
+                switch failure {
+                case .read:
+                    self?.showUserMessage(.warning, title: "Could Not Read Draft")
+                case .save:
+                    self?.showUserMessage(.warning, title: "Could Not Save Draft",
+                                          detail: "Save your transcript before continuing.", autoDismissAfter: nil)
+                case .discard:
+                    self?.showUserMessage(.warning, title: "Could Not Discard Draft", autoDismissAfter: nil)
+                }
+            }
+        )
+    }
+
+    private func scheduleProjectRecovery() {
+        guard let projectRecovery, !isResettingProject, !audioState.isTranscribing,
+              canSaveCurrentProject || projectRecovery.hasActiveDraft else { return }
+        projectRecovery.schedule()
+    }
+
+    private func makeProjectDraft(id: String) -> CaptionMateProject? {
+        guard let snapshot = makeCurrentProjectSnapshot(), snapshot != lastSavedProjectSnapshot else { return nil }
+        let now = Date()
+        return CaptionMateProject(
+            id: id, displayName: projectDisplayName(from: snapshot.sidecar),
+            createdAt: now, updatedAt: now,
+            sourceAudioPath: snapshot.sourceAudioPath,
+            sourceAudioBookmarkData: snapshot.sourceAudioBookmarkData,
+            lastExportedAt: nil, sidecar: snapshot.sidecar
+        )
+    }
+
+    var canRestoreProjectDraft: Bool {
+        !canSaveCurrentProject && !audioState.isTranscribing && !isTranscriptionBusy &&
+            !isSpeakerDiarizationBusy && activeAudioImportID == nil && !uiState.isFilePickerPresented &&
+            !isExporting && audioState.importedAudioURL == nil && audioState.sourceAudioURL == nil &&
+            batchQueue.isEmpty
+    }
+
+    func restoreProjectDraft(_ draft: CaptionMateProject, from recovery: ProjectDraftRecovery) {
+        guard projectRecovery === recovery, canRestoreProjectDraft else { return }
+        resetState()
+        // Never adopt the draft's ID as a saved project ID. A future Save creates a new project.
+        restoreTranscriptionSidecar(draft.sidecar)
+        audioState.audioFileName = draft.sidecar.audioFileName
+        audioState.sourceAudioURL = draft.sourceAudioPath.map { URL(fileURLWithPath: $0) }
+        audioState.sourceAudioBookmarkData = draft.sourceAudioBookmarkData
+        recovery.adopt(draft)
+        restoreSourceAudio(showMessage: true)
     }
 
     // MARK: - Project Library
@@ -863,6 +973,7 @@ class ContentViewModel: ObservableObject {
             if showMessage {
                 showUserMessage(.success, title: "Project Saved", detail: project.displayName)
             }
+            projectRecovery?.clearCurrentDraft()
 
             return projectLibraryState.summaries.first { $0.id == project.id }
         } catch {
@@ -880,6 +991,7 @@ class ContentViewModel: ObservableObject {
 
     @discardableResult
     func openProjectSavingCurrentChangesFirst(id: String, showMessage: Bool = true) -> Bool {
+        guard !isBatchTranscribing else { return false }
         guard saveCurrentProject(showMessage: showMessage) != nil else {
             return false
         }
@@ -888,19 +1000,17 @@ class ContentViewModel: ObservableObject {
     }
 
     func openProject(id: String, showMessage: Bool = true) {
+        guard !isBatchTranscribing else { return }
         do {
             let project = try projectStore.load(id: id)
+            // "Open Without Saving" discards only after the destination is readable.
+            guard projectRecovery?.clearCurrentDraft() ?? true else { return }
             resetState()
             restoreTranscriptionSidecar(project.sidecar)
             audioState.audioFileName = project.sidecar.audioFileName
             audioState.sourceAudioBookmarkData = project.sourceAudioBookmarkData
             // A source reference can remain valid even while its drive is offline.
             audioState.sourceAudioURL = project.sourceAudioPath.map { URL(fileURLWithPath: $0) }
-
-            if let sourceAudioURL = resolveProjectAudioURL(project) {
-                audioState.importedAudioURL = sourceAudioURL
-                audioState.sourceAudioURL = sourceAudioURL
-            }
 
             projectLibraryState.activeProjectID = project.id
             projectLibraryState.activeProjectDisplayName = project.displayName
@@ -909,7 +1019,8 @@ class ContentViewModel: ObservableObject {
             projectLibraryState.errorMessage = nil
             refreshProjectLibrary()
 
-            if showMessage {
+            restoreSourceAudio(showMessage: showMessage)
+            if showMessage, projectMovieTask == nil {
                 let audioDetail = audioState.importedAudioURL == nil ?
                     "Original audio is missing. You can still edit and export subtitles." :
                     "Project subtitles restored."
@@ -924,6 +1035,7 @@ class ContentViewModel: ObservableObject {
     }
 
     func deleteProject(id: String, showMessage: Bool = true) {
+        guard !isBatchTranscribing else { return }
         do {
             let deletedActiveProject = projectLibraryState.activeProjectID == id
             try projectStore.delete(id: id)
@@ -955,6 +1067,7 @@ class ContentViewModel: ObservableObject {
         displayName: String,
         showMessage: Bool = true
     ) -> Bool {
+        guard !isBatchTranscribing else { return false }
         do {
             let renamedProject = try projectStore.rename(
                 id: id,
@@ -964,6 +1077,7 @@ class ContentViewModel: ObservableObject {
                 projectLibraryState.activeProjectDisplayName = renamedProject.displayName
                 projectLibraryState.lastSavedAt = renamedProject.updatedAt
                 lastSavedProjectSnapshot = Self.snapshot(for: renamedProject)
+                scheduleProjectRecovery()
             }
 
             refreshProjectLibrary()
@@ -1011,6 +1125,7 @@ class ContentViewModel: ObservableObject {
         }
     }
 
+    /// Movie requests are accepted synchronously, but only a successful extraction changes the link.
     @discardableResult
     func relinkProjectAudio(
         id: String,
@@ -1018,91 +1133,135 @@ class ContentViewModel: ObservableObject {
         needsSecurityScopedAccess: Bool,
         showMessage: Bool = true
     ) -> Bool {
-        let didStartAccessing = needsSecurityScopedAccess ?
-            sourceAudioURL.startAccessingSecurityScopedResource() : false
-        var shouldKeepSecurityScopeOpen = false
-        defer {
-            if didStartAccessing && !shouldKeepSecurityScopeOpen {
-                sourceAudioURL.stopAccessingSecurityScopedResource()
-            }
-        }
-
+        guard !isBatchTranscribing else { return false }
+        let source = MediaImportService.Source(sourceAudioURL, needsSecurityScopedAccess: needsSecurityScopedAccess)
         do {
-            let bookmarkData = try? sourceAudioURL.bookmarkData(
-                options: [.withSecurityScope],
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            )
-            let relinkedProject = try projectStore.relinkSourceAudio(
-                id: id,
-                sourceAudioURL: sourceAudioURL,
-                bookmarkData: bookmarkData
-            )
-
-            if projectLibraryState.activeProjectID == id {
-                stopImportedAudio()
-                stopSourceAudioAccessIfNeeded()
-                audioPlayer = nil
-                audioState.sourceAudioURL = sourceAudioURL
-                audioState.importedAudioURL = sourceAudioURL
-                audioState.sourceAudioBookmarkData = bookmarkData
-                audioState.totalDuration = 0
-                audioPlaybackState.currentPlayerTime = 0
-                projectLibraryState.lastSavedAt = relinkedProject.updatedAt
-                lastSavedProjectSnapshot = Self.snapshot(for: relinkedProject)
-                if didStartAccessing {
-                    activeSourceAudioAccessURL = sourceAudioURL
-                    shouldKeepSecurityScopeOpen = true
-                }
-            }
-
-            refreshProjectLibrary()
-            projectLibraryState.errorMessage = nil
-
-            if showMessage {
-                showUserMessage(
-                    .success,
-                    title: "Audio Relinked",
-                    detail: sourceAudioURL.lastPathComponent
-                )
+            try source.validate()
+            if source.isMovie {
+                prepareProjectMovie(source, relinking: id, showMessage: showMessage)
+            } else {
+                try commitAudioRelink(id: id, source: source, preparedURL: nil, showMessage: showMessage)
+                cancelAudioImport()
             }
             return true
         } catch {
-            projectLibraryState.errorMessage = error.localizedDescription
-            if showMessage {
-                showUserMessage(.error, title: "Audio Relink Failed", detail: error.localizedDescription)
-            }
+            reportProjectAudioError(error, showMessage: showMessage)
             return false
         }
     }
 
-    private func resolveProjectAudioURL(_ project: CaptionMateProject) -> URL? {
-        if let bookmarkData = project.sourceAudioBookmarkData {
+    private func commitAudioRelink(
+        id: String, source: MediaImportService.Source, preparedURL: URL?, showMessage: Bool
+    ) throws {
+        // Load the project at commit time so changes saved during extraction are not overwritten.
+        let project = try projectStore.relinkSourceAudio(
+            id: id, sourceAudioURL: source.url, bookmarkData: source.bookmarkData
+        )
+        if projectLibraryState.activeProjectID == id {
+            audioState.sourceAudioURL = source.url
+            attachProjectAudio(source, preparedURL: preparedURL)
+            audioState.sourceAudioBookmarkData = project.sourceAudioBookmarkData
+            projectLibraryState.lastSavedAt = project.updatedAt
+            lastSavedProjectSnapshot = Self.snapshot(for: project)
+        }
+        refreshProjectLibrary()
+        if showMessage {
+            showUserMessage(.success, title: "Audio Relinked", detail: source.url.lastPathComponent)
+        }
+    }
+
+    private func restoreSourceAudio(showMessage: Bool) {
+        guard let source = resolveSourceAudio() else { return }
+        // A bookmark can resolve /var as /private/var. Keep the stored spelling for the same file.
+        if let original = audioState.sourceAudioURL, original.path != source.url.path,
+           original.resolvingSymlinksInPath().path != source.url.resolvingSymlinksInPath().path {
+            audioState.sourceAudioURL = source.url
+        } else if audioState.sourceAudioURL == nil {
+            audioState.sourceAudioURL = source.url
+        }
+        if source.isMovie {
+            prepareProjectMovie(source, relinking: nil, showMessage: showMessage)
+        } else {
+            attachProjectAudio(source, preparedURL: nil)
+        }
+    }
+
+    private func resolveSourceAudio() -> MediaImportService.Source? {
+        if let bookmarkData = audioState.sourceAudioBookmarkData {
             var isStale = false
-            if let bookmarkedURL = try? URL(
+            if let url = try? URL(
                 resolvingBookmarkData: bookmarkData,
-                options: [.withSecurityScope],
+                options: [.withSecurityScope, .withoutUI],
                 relativeTo: nil,
                 bookmarkDataIsStale: &isStale
             ) {
-                let didStartAccessing = bookmarkedURL.startAccessingSecurityScopedResource()
-                if FileManager.default.fileExists(atPath: bookmarkedURL.path) {
-                    if didStartAccessing {
-                        activeSourceAudioAccessURL = bookmarkedURL
-                    }
-                    return bookmarkedURL
-                }
-                if didStartAccessing {
-                    bookmarkedURL.stopAccessingSecurityScopedResource()
-                }
+                let source = MediaImportService.Source(url, needsSecurityScopedAccess: true)
+                if (try? source.validate()) != nil { return source }
             }
         }
+        guard let url = audioState.sourceAudioURL else { return nil }
+        let source = MediaImportService.Source(url, needsSecurityScopedAccess: false)
+        return (try? source.validate()) != nil ? source : nil
+    }
 
-        guard let sourceAudioPath = project.sourceAudioPath,
-              FileManager.default.fileExists(atPath: sourceAudioPath) else {
-            return nil
+    private func prepareProjectMovie(
+        _ source: MediaImportService.Source, relinking projectID: String?, showMessage: Bool
+    ) {
+        cancelAudioImport()
+        if showMessage { showUserMessage(.info, title: "Preparing Audio") }
+        projectMovieTask = Task { [weak self] in
+            defer {
+                if !Task.isCancelled { self?.projectMovieTask = nil }
+            }
+            do {
+                let localURL = try await MediaImportService.prepareAudio(from: source)
+                defer {
+                    // Also discard validation output when relinking a non-active project.
+                    if self?.audioState.temporaryAudioURL != localURL {
+                        try? FileManager.default.removeItem(at: localURL)
+                    }
+                }
+                guard let self, !Task.isCancelled else { return }
+                if let projectID {
+                    try self.commitAudioRelink(
+                        id: projectID, source: source, preparedURL: localURL, showMessage: showMessage
+                    )
+                } else {
+                    self.attachProjectAudio(source, preparedURL: localURL)
+                    if showMessage {
+                        self.showUserMessage(.success, title: "Project Opened", detail: "Project subtitles restored.")
+                    }
+                }
+            } catch {
+                guard !Task.isCancelled else { return }
+                self?.reportProjectAudioError(error, showMessage: showMessage, relinking: projectID != nil)
+            }
         }
-        return URL(fileURLWithPath: sourceAudioPath)
+    }
+
+    private func reportProjectAudioError(_ error: Error, showMessage: Bool, relinking: Bool = true) {
+        projectLibraryState.errorMessage = error.localizedDescription
+        if showMessage {
+            showUserMessage(.error, title: relinking ? "Audio Relink Failed" : "Audio Playback Failed",
+                            detail: error.localizedDescription)
+        }
+    }
+
+    private func attachProjectAudio(_ source: MediaImportService.Source, preparedURL: URL?) {
+        stopImportedAudio()
+        cancelAudioProcessingTasks()
+        audioPlayer = nil
+        cleanupPreviousAudioFile()
+        activeSourceAudioAccess = preparedURL == nil ? source : nil
+        let playbackURL = preparedURL ?? source.url
+        audioState.importedAudioURL = playbackURL
+        audioState.temporaryAudioURL = preparedURL
+        audioState.totalDuration = 0
+        audioState.waveformSamples = []
+        audioState.isWaveformProcessing = true
+        normalizedVolumeFactor = 1
+        updateNormalizationFactor(for: playbackURL)
+        startWaveformProcessing(for: playbackURL)
     }
 
     private func makeCurrentProjectSidecar() -> CaptionMateSidecar? {
@@ -1149,6 +1308,7 @@ class ContentViewModel: ObservableObject {
     private func projectDisplayName(from sidecar: CaptionMateSidecar) -> String {
         let candidates = [
             projectLibraryState.activeProjectDisplayName ?? "",
+            projectRecovery?.restoredName ?? "",
             audioState.audioFileName,
             sidecar.audioFileName,
         ]
@@ -1190,55 +1350,30 @@ class ContentViewModel: ObservableObject {
         let sidecarRestoreError: String?
     }
 
-    nonisolated private static func appTemporaryAudioDirectoryURL() -> URL {
-        FileManager.default.temporaryDirectory
-            .appendingPathComponent("CaptionMateAudio", isDirectory: true)
-    }
-
     nonisolated private static func prepareAudioImport(
         from sourceURL: URL,
         needsSecurityScopedAccess: Bool
     ) async throws -> PreparedAudioImport {
-        let worker = Task.detached(priority: .userInitiated) {
-            try Task.checkCancellation()
-            let didStartAccessing = needsSecurityScopedAccess ?
-                sourceURL.startAccessingSecurityScopedResource() : false
-            defer {
-                if didStartAccessing {
-                    sourceURL.stopAccessingSecurityScopedResource()
-                }
-            }
-
-            let localURL = try copyAudioFileToTemporaryDirectory(from: sourceURL)
-            var prepared = false
-            defer {
-                if !prepared { try? FileManager.default.removeItem(at: localURL) }
-            }
-            try Task.checkCancellation()
-            let sidecarResult = loadSidecarIfPresent(nextTo: sourceURL)
-            let sourceBookmarkData = try? sourceURL.bookmarkData(
-                options: [.withSecurityScope],
-                includingResourceValuesForKeys: nil,
-                relativeTo: nil
-            )
-
-            try Task.checkCancellation()
-            prepared = true
-            return PreparedAudioImport(
-                localURL: localURL,
-                sourceURL: sourceURL,
-                sourceBookmarkData: sourceBookmarkData,
-                displayName: sourceURL.deletingPathExtension().lastPathComponent,
-                sidecar: sidecarResult.sidecar,
-                sidecarURL: sidecarResult.url,
-                sidecarRestoreError: sidecarResult.errorMessage
-            )
+        let source = MediaImportService.Source(sourceURL, needsSecurityScopedAccess: needsSecurityScopedAccess)
+        let localURL = try await MediaImportService.prepareAudio(from: source)
+        var prepared = false
+        defer {
+            if !prepared { try? FileManager.default.removeItem(at: localURL) }
         }
-        return try await withTaskCancellationHandler {
-            try await worker.value
-        } onCancel: {
-            worker.cancel()
-        }
+        try Task.checkCancellation()
+        let sidecarResult = loadSidecarIfPresent(nextTo: sourceURL)
+        let bookmark = source.bookmarkData
+        try Task.checkCancellation()
+        prepared = true
+        return PreparedAudioImport(
+            localURL: localURL,
+            sourceURL: sourceURL,
+            sourceBookmarkData: bookmark,
+            displayName: sourceURL.deletingPathExtension().lastPathComponent,
+            sidecar: sidecarResult.sidecar,
+            sidecarURL: sidecarResult.url,
+            sidecarRestoreError: sidecarResult.errorMessage
+        )
     }
 
     nonisolated private static func loadSidecarIfPresent(
@@ -1254,25 +1389,6 @@ class ContentViewModel: ObservableObject {
         } catch {
             return (nil, sidecarURL, error.localizedDescription)
         }
-    }
-
-    nonisolated private static func copyAudioFileToTemporaryDirectory(
-        from sourceURL: URL
-    ) throws -> URL {
-        let fileManager = FileManager.default
-        let tempDirectoryURL = appTemporaryAudioDirectoryURL()
-        try fileManager.createDirectory(
-            at: tempDirectoryURL,
-            withIntermediateDirectories: true
-        )
-
-        let fileExtension = sourceURL.pathExtension
-        let uniqueFileName = fileExtension.isEmpty ?
-            UUID().uuidString : "\(UUID().uuidString).\(fileExtension)"
-        let localFileURL = tempDirectoryURL.appendingPathComponent(uniqueFileName)
-
-        try fileManager.copyItem(at: sourceURL, to: localFileURL)
-        return localFileURL
     }
 
     nonisolated private static func normalizationFactor(for audioURL: URL) -> Float {
@@ -1410,6 +1526,9 @@ class ContentViewModel: ObservableObject {
 
     /// 상태 초기화: 모든 상태 모델의 값을 초기값으로 재설정
     func resetState(preservingImportedAudio: Bool = false) {
+        projectRecovery?.finishDocument()
+        isResettingProject = true
+        defer { isResettingProject = false }
         cancelAudioImport()
         cancelActiveTranscriptionTask()
         cancelActiveSpeakerDiarizationTask()
@@ -1432,7 +1551,7 @@ class ContentViewModel: ObservableObject {
             audioState.totalDuration = 0
             audioPlaybackState.currentPlayerTime = 0
             audioPlayer = nil
-            stopSourceAudioAccessIfNeeded()
+            activeSourceAudioAccess = nil
         }
 
         transcriptionState.currentText = ""
@@ -1487,6 +1606,10 @@ class ContentViewModel: ObservableObject {
     }
 
     func cancelTranscription() {
+        if isBatchTranscribing {
+            cancelBatchTranscription()
+            return
+        }
         cancelActiveTranscriptionTask()
         resetState()
     }
@@ -1509,6 +1632,9 @@ class ContentViewModel: ObservableObject {
     }
 
     func prepareForClose() {
+        invalidateBatchTranscription()
+        projectRecovery?.finishDocument()
+        projectRecovery = nil
         cancelAudioImport()
         cancelActiveTranscriptionTask()
         cancelActiveSpeakerDiarizationTask()
@@ -1552,7 +1678,13 @@ class ContentViewModel: ObservableObject {
         pendingModelLoadIsRepair = false
 
         stopImportedAudio()
-        stopSourceAudioAccessIfNeeded()
+        audioPlayer = nil
+        activeSourceAudioAccess = nil
+        cleanupPreviousAudioFile()
+        audioState.importedAudioURL = nil
+        audioState.waveformSamples = []
+        audioState.isWaveformProcessing = false
+        audioState.totalDuration = 0
     }
 
     /// Compute 옵션 생성
@@ -2811,46 +2943,76 @@ class ContentViewModel: ObservableObject {
 
     // MARK: - 파일 선택 및 처리
 
+    func importSubtitles(from url: URL) async {
+        guard canChangeModel, !isExporting else { return }
+        let operationID = beginAudioImportOperation()
+        defer { if activeAudioImportID == operationID { cancelAudioImport() } }
+        do {
+            let cues = try await CancellableAudioWork.run { try SubtitleImport.read(url) }
+            guard activeAudioImportID == operationID, canChangeModel, !isExporting else { return }
+            guard makeCurrentProjectSnapshot() == audioImportSnapshot else {
+                showUserMessage(.warning, title: "Import Failed",
+                                detail: "The transcript changed during import. Your current work was kept.")
+                return
+            }
+            guard confirmDiscardingUnsavedChanges() else { return }
+            resetState()
+            clearBatchQueue()
+            audioState.audioFileName = url.deletingPathExtension().lastPathComponent
+            transcriptionResult = TranscriptionResult(
+                text: cues.map(\.text).joined(separator: " "), segments: cues,
+                language: selectedLanguage, timings: TranscriptionTimings()
+            )
+            transcriptionState.confirmedSegments = cues
+            transcriptionState.speakerAssignments = Array(repeating: nil, count: cues.count)
+            refreshSubtitleQualityIssues()
+            uiState.isTranscribingView = true
+            beginSubtitleEditing()
+        } catch {
+            guard activeAudioImportID == operationID, !Task.isCancelled else { return }
+            showUserMessage(.error, title: "Import Failed",
+                            detail: "Choose a valid UTF-8 SRT or WebVTT file up to 16 MB.")
+        }
+    }
+
     /// 파일 선택
     func selectFile() {
+        guard !isBatchTranscribing else { return }
         uiState.isFilePickerPresented = true
     }
 
     /// 파일 선택 결과 처리 (파일 임포트 후 URL 저장 및 전사 호출)
     func handleFilePicker(result: Result<[URL], Error>) {
+        guard !isBatchTranscribing else { return }
         switch result {
         case let .success(urls):
             guard !urls.isEmpty, confirmDiscardingUnsavedChanges() else { return }
-            if urls.count > 1 {
-                setBatchQueue(urls, needsSecurityScopedAccess: true)
-            } else {
-                clearBatchQueue()
-            }
-
-            guard let selectedFileURL = urls.first else { return }
-            let operationID = beginAudioImportOperation()
-            Task { [weak self] in
-                guard let self else { return }
-                if urls.count > 1 {
-                    await self.processSelectedFile(
-                        selectedFileURL, needsSecurityScopedAccess: true,
-                        batchIndex: 0, operationID: operationID
-                    )
-                } else {
-                    await self.processSelectedFile(
-                        selectedFileURL,
-                        needsSecurityScopedAccess: true,
-                        operationID: operationID
-                    )
-                }
-            }
+            importSelectedFiles(urls)
         case let .failure(error):
-            print("File selection error: \(error.localizedDescription)")
+            guard (error as? CocoaError)?.code != .userCancelled else { return }
             showUserMessage(.error, title: "Import Failed", detail: error.localizedDescription)
         }
     }
 
+    private func importSelectedFiles(_ urls: [URL]) {
+        guard let first = urls.first else { return }
+        let isBatch = urls.count > 1
+        if isBatch {
+            setBatchQueue(urls, needsSecurityScopedAccess: true)
+        } else {
+            clearBatchQueue()
+        }
+        let operationID = beginAudioImportOperation()
+        Task { [weak self] in
+            await self?.processSelectedFile(
+                first, needsSecurityScopedAccess: true,
+                batchIndex: isBatch ? 0 : nil, operationID: operationID
+            )
+        }
+    }
+
     func setBatchQueue(_ urls: [URL], needsSecurityScopedAccess: Bool) {
+        invalidateBatchTranscription()
         cancelAudioImport()
         batchQueue = urls.map { url in
             BatchImportItem(
@@ -2868,13 +3030,14 @@ class ContentViewModel: ObservableObject {
     }
 
     func clearBatchQueue() {
+        invalidateBatchTranscription()
         cancelAudioImport()
         batchQueue = []
         currentBatchIndex = nil
     }
 
     func loadBatchItem(at index: Int, confirmingChanges: Bool = true) async {
-        guard batchQueue.indices.contains(index) else { return }
+        guard !isBatchTranscribing, batchQueue.indices.contains(index) else { return }
         guard !confirmingChanges || confirmDiscardingUnsavedChanges() else { return }
         let item = batchQueue[index]
         await processSelectedFile(
@@ -2910,6 +3073,7 @@ class ContentViewModel: ObservableObject {
 
     func removeBatchItem(at index: Int) {
         guard batchQueue.indices.contains(index) else { return }
+        invalidateBatchTranscription()
         cancelAudioImport()
         batchQueue.remove(at: index)
 
@@ -2921,6 +3085,10 @@ class ContentViewModel: ObservableObject {
     }
 
     private func cancelAudioImport() {
+        pendingDrop?.loads.forEach { $0.cancel() }
+        pendingDrop = nil
+        projectMovieTask?.cancel()
+        projectMovieTask = nil
         audioImportTask?.cancel()
         audioImportTask = nil
         activeAudioImportID = nil
@@ -2936,15 +3104,16 @@ class ContentViewModel: ObservableObject {
     }
 
     /// Prepare off-main and publish a complete import only while it still owns the document.
+    @discardableResult
     @MainActor
     func processSelectedFile(
         _ selectedFileURL: URL,
         needsSecurityScopedAccess: Bool,
         batchIndex: Int? = nil,
         operationID requestedOperationID: UUID? = nil
-    ) async {
+    ) async -> Bool {
         let operationID = requestedOperationID ?? beginAudioImportOperation()
-        guard activeAudioImportID == operationID else { return }
+        guard activeAudioImportID == operationID else { return false }
         let originalSnapshot = audioImportSnapshot
         let prepare = audioImportPreparer
         let task = Task.detached(priority: .userInitiated) {
@@ -2969,18 +3138,18 @@ class ContentViewModel: ObservableObject {
             defer {
                 if !committed { try? FileManager.default.removeItem(at: importedAudio.localURL) }
             }
-            guard activeAudioImportID == operationID, !task.isCancelled, !Task.isCancelled else { return }
+            guard activeAudioImportID == operationID, !task.isCancelled, !Task.isCancelled else { return false }
             let audioAsset = AVURLAsset(url: importedAudio.localURL)
             let duration = try? await audioAsset.load(.duration)
-            guard activeAudioImportID == operationID, !task.isCancelled, !Task.isCancelled else { return }
+            guard activeAudioImportID == operationID, !task.isCancelled, !Task.isCancelled else { return false }
             guard makeCurrentProjectSnapshot() == originalSnapshot else {
                 showUserMessage(.warning, title: "Import Failed",
                                 detail: "The transcript changed during import. Your current work was kept.")
-                return
+                return false
             }
             if let batchIndex {
                 guard batchQueue.indices.contains(batchIndex),
-                      batchQueue[batchIndex].url == selectedFileURL else { return }
+                      batchQueue[batchIndex].url == selectedFileURL else { return false }
             }
 
             activeAudioImportID = nil
@@ -3050,11 +3219,12 @@ class ContentViewModel: ObservableObject {
 
             updateNormalizationFactor(for: importedAudio.localURL)
             startWaveformProcessing(for: importedAudio.localURL)
+            return true
         } catch {
             guard activeAudioImportID == operationID,
-                  !task.isCancelled, !Task.isCancelled, !(error is CancellationError) else { return }
-            print("File selection error: \(error.localizedDescription)")
+                  !task.isCancelled, !Task.isCancelled, !(error is CancellationError) else { return false }
             showUserMessage(.error, title: "Import Failed", detail: error.localizedDescription)
+            return false
         }
     }
 
@@ -3121,44 +3291,110 @@ class ContentViewModel: ObservableObject {
         player.volume = normalizedVolumeFactor * Float(audioVolume)
     }
 
+    var canStartBatchTranscription: Bool {
+        guard canChangeModel, activeAudioImportID == nil, batchQueue.count > 1,
+              let index = currentBatchIndex else { return false }
+        return preparedBatchAudio(at: index) != nil
+    }
+
+    @discardableResult
+    func startBatchTranscription() -> Task<Void, Never>? {
+        guard canStartBatchTranscription, let first = currentBatchIndex else { return nil }
+        let queue = batchQueue
+        let analyzeSpeakers = enableSpeakerDiarization
+        batchProgress = BatchTranscriptionProgress(firstIndex: first, total: queue.count - first)
+        let task = Task { [weak self] in
+            defer { self?.finishBatchTranscription() }
+            for index in first ..< queue.count {
+                guard !Task.isCancelled,
+                      await self?.processBatchItem(
+                          queue[index], at: index, needsImport: index != first,
+                          analyzeSpeakers: analyzeSpeakers
+                      ) == true else { return }
+                self?.batchProgress?.saved += 1
+            }
+        }
+        batchTask = task
+        return task
+    }
+
+    private func finishBatchTranscription() {
+        batchTask = nil
+        defer { loadPendingModelIfReady() }
+        guard let batchProgress else { return }
+        if batchProgress.isComplete {
+            showUserMessage(.success, title: "Batch Complete")
+        } else if Task.isCancelled {
+            showUserMessage(.info, title: "Transcription Cancelled")
+        } else if uiState.userMessage?.kind != .warning, uiState.userMessage?.kind != .error {
+            showUserMessage(.warning, title: "Batch Stopped")
+        }
+    }
+
+    func cancelBatchTranscription() {
+        guard let batchTask else { return }
+        batchTask.cancel()
+        batchProgress?.isCancelled = true
+        cancelActiveSpeakerDiarizationTask()
+    }
+
+    private func invalidateBatchTranscription() {
+        cancelBatchTranscription()
+        batchProgress = nil
+    }
+
     /// 파일 전사 시작
     func transcribeFile(path: String) {
-        guard canChangeModel else { return }
-        guard confirmDiscardingUnsavedChanges() else { return }
+        guard canChangeModel, confirmDiscardingUnsavedChanges() else { return }
+        let taskID = prepareFileTranscription()
+        transcribeTask = Task { [weak self] in
+            _ = await self?.runFileTranscription(path: path, taskID: taskID)
+        }
+    }
+
+    func transcribeBatchFile(path: String) async -> Bool {
+        guard let batchTask, !batchTask.isCancelled else { return false }
+        let taskID = prepareFileTranscription()
+        // The queue owns the same worker during decoding, not a second detached task.
+        transcribeTask = batchTask
+        return await runFileTranscription(path: path, taskID: taskID)
+    }
+
+    private func prepareFileTranscription() -> UUID {
         resetState(preservingImportedAudio: true)
         stopImportedAudio()
         whisperKit?.audioProcessor = AudioProcessor()
         let taskID = UUID()
         activeTranscribeTaskID = taskID
         audioState.isTranscribing = true
-        transcribeTask = Task { [weak self] in
-            guard let self else { return }
-            defer {
-                if self.activeTranscribeTaskID == taskID {
-                    self.audioState.isTranscribing = false
-                    self.transcribeTask = nil
-                    self.activeTranscribeTaskID = nil
-                    self.loadPendingModelIfReady()
-                }
-            }
-            guard !Task.isCancelled, self.activeTranscribeTaskID == taskID else { return }
-            self.showUserMessage(.info, title: "Transcribing", detail: self.audioState.audioFileName)
+        return taskID
+    }
 
-            do {
-                try await self.transcribeCurrentFile(path: path)
-            } catch is CancellationError {
-                guard self.activeTranscribeTaskID == taskID else { return }
-                self.showUserMessage(.info, title: "Transcription Cancelled")
-            } catch {
-                guard self.activeTranscribeTaskID == taskID else { return }
-                print("Transcription error: \(error.localizedDescription)")
-                self.showUserMessage(
-                    .error,
-                    title: "Transcription Failed",
-                    detail: error.localizedDescription
-                )
+    private func runFileTranscription(path: String, taskID: UUID) async -> Bool {
+        defer {
+            if activeTranscribeTaskID == taskID {
+                audioState.isTranscribing = false
+                transcribeTask = nil
+                activeTranscribeTaskID = nil
+                loadPendingModelIfReady()
             }
         }
+        guard !Task.isCancelled, activeTranscribeTaskID == taskID else { return false }
+        showUserMessage(.info, title: "Transcribing", detail: audioState.audioFileName)
+        do {
+            try await transcribeCurrentFile(path: path)
+            try Task.checkCancellation()
+            return activeTranscribeTaskID == taskID
+        } catch is CancellationError {
+            if activeTranscribeTaskID == taskID, !isBatchTranscribing {
+                showUserMessage(.info, title: "Transcription Cancelled")
+            }
+        } catch {
+            if activeTranscribeTaskID == taskID, !Task.isCancelled {
+                showUserMessage(.error, title: "Transcription Failed", detail: error.localizedDescription)
+            }
+        }
+        return false
     }
 
     /// 오디오 파일 전사 진행
@@ -3175,15 +3411,20 @@ class ContentViewModel: ObservableObject {
 
         let transcription = try await transcribeAudioSamples(audioFileSamples)
         try Task.checkCancellation()
+        if isBatchTranscribing, transcription?.segments.contains(where: {
+            $0.text.contains { !$0.isWhitespace }
+        }) != true {
+            transcriptionState.currentText = ""
+            showUserMessage(.warning, title: "Batch Stopped", detail: "No subtitles are ready.")
+            return
+        }
         let shouldRunSpeakerDiarization = enableSpeakerDiarization &&
             isSpeakerDiarizationAvailable &&
             (transcription?.segments.isEmpty == false)
 
-        await MainActor.run {
-            transcriptionState.currentText = ""
-            transcriptionResult = transcription
-
-            guard let segments = transcription?.segments else { return }
+        transcriptionState.currentText = ""
+        transcriptionResult = transcription
+        if let segments = transcription?.segments {
             transcriptionState.tokensPerSecond = transcription?.timings.tokensPerSecond ?? 0
             transcriptionState.effectiveRealTimeFactor = transcription?.timings.realTimeFactor ?? 0
             transcriptionState.effectiveSpeedFactor = transcription?.timings.speedFactor ?? 0
@@ -3201,11 +3442,13 @@ class ContentViewModel: ObservableObject {
             speakerReanalysisBackup = nil
             uiState.isSubtitleEditing = false
             refreshSubtitleQualityIssues()
-            showUserMessage(
-                .success,
-                title: "Transcription Complete",
-                detail: "\(segments.count) segments are ready to edit and export."
-            )
+            if !isBatchTranscribing {
+                showUserMessage(
+                    .success,
+                    title: "Transcription Complete",
+                    detail: "\(segments.count) segments are ready to edit and export."
+                )
+            }
             audioState.isTranscribing = false
         }
 
@@ -3225,7 +3468,11 @@ class ContentViewModel: ObservableObject {
         guard let task = beginSpeakerDiarization(audioSamplesProvider: {
             audioSamples
         }) else { return }
-        await task.value
+        await withTaskCancellationHandler {
+            await task.value
+        } onCancel: {
+            task.cancel()
+        }
     }
 
     @discardableResult
@@ -3408,7 +3655,7 @@ class ContentViewModel: ObservableObject {
             names: transcriptionState.speakerNames,
             analysis: transcriptionState.speakerAnalysis,
             status: status,
-            focusedIndex: uiState.focusedSubtitleSegmentIndex
+            focusedIndex: validSubtitleFocus
         )
     }
 
@@ -3549,6 +3796,7 @@ class ContentViewModel: ObservableObject {
     }
 
     func openSubtitleReview(forExport: Bool = false, filter: SubtitleIssueFilter = .all) {
+        guard !isBatchTranscribing else { return }
         refreshSubtitleQualityIssues()
         uiState.subtitleIssueFilter = filter
         uiState.subtitleReviewIsForExport = forExport
@@ -3617,6 +3865,7 @@ class ContentViewModel: ObservableObject {
                             detail: "Speaker-boundary splitting needs matching word timings. Transcribe again with speaker diarization enabled.")
             return
         }
+        let focused = validSubtitleFocus
         registerSubtitleUndo()
         normalizeSpeakerAssignmentCount()
         transcriptionState.confirmedSegments.replaceSubrange(index ... index, with: parts)
@@ -3628,7 +3877,7 @@ class ContentViewModel: ObservableObject {
         )
         transcriptionResult?.segments = transcriptionState.confirmedSegments
         transcriptionResult?.text = transcriptionState.confirmedSegments.map(\.text).joined(separator: " ")
-        uiState.focusedSubtitleSegmentIndex = index
+        uiState.focusedSubtitleSegmentIndex = focused.map { $0 > index ? $0 + parts.count - 1 : $0 } ?? index
         refreshSubtitleQualityIssues()
     }
 
@@ -3859,7 +4108,43 @@ class ContentViewModel: ObservableObject {
     }
 
     func cancelSpeakerDiarization() {
-        cancelActiveSpeakerDiarizationTask()
+        if isBatchTranscribing {
+            cancelBatchTranscription()
+        } else {
+            cancelActiveSpeakerDiarizationTask()
+        }
+    }
+
+    private var validSubtitleFocus: Int? {
+        guard let index = uiState.focusedSubtitleSegmentIndex,
+              transcriptionState.confirmedSegments.indices.contains(index) else { return nil }
+        return index
+    }
+
+    private func prepareSubtitleSearch() -> String {
+        if uiState.focusedSubtitleSegmentIndex != nil, validSubtitleFocus == nil {
+            uiState.focusedSubtitleSegmentIndex = nil
+        }
+        return uiState.subtitleSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    private func nextSubtitleMatch(
+        _ query: String,
+        includingFocus: Bool
+    ) -> (index: Int, range: Range<String.Index>)? {
+        let segments = transcriptionState.confirmedSegments
+        let start = validSubtitleFocus.map { includingFocus ? $0 : $0 + 1 } ?? 0
+        func first(in indices: Range<Int>) -> (Int, Range<String.Index>)? {
+            for index in indices {
+                if let range = segments[index].text.range(
+                    of: query, options: [.caseInsensitive, .diacriticInsensitive]
+                ) {
+                    return (index, range)
+                }
+            }
+            return nil
+        }
+        return first(in: start ..< segments.count) ?? first(in: 0 ..< start)
     }
 
     func subtitleSearchMatchCount() -> Int {
@@ -3874,66 +4159,42 @@ class ContentViewModel: ObservableObject {
     }
 
     func focusNextSubtitleSearchMatch() {
-        let query = uiState.subtitleSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !query.isEmpty,
-              !transcriptionState.confirmedSegments.isEmpty else {
+        let query = prepareSubtitleSearch()
+        guard !query.isEmpty, !transcriptionState.confirmedSegments.isEmpty else {
             showUserMessage(.warning, title: "Search Unavailable")
             return
         }
-
-        let startIndex = (uiState.focusedSubtitleSegmentIndex ?? -1) + 1
-        let orderedIndices = Array(transcriptionState.confirmedSegments.indices[startIndex...]) +
-            Array(transcriptionState.confirmedSegments.indices[..<min(
-                startIndex,
-                transcriptionState.confirmedSegments.count
-            )])
-
-        guard let matchIndex = orderedIndices.first(where: { index in
-            transcriptionState.confirmedSegments[index].text.range(
-                of: query,
-                options: [.caseInsensitive, .diacriticInsensitive]
-            ) != nil
-        }) else {
+        guard let match = nextSubtitleMatch(query, includingFocus: false) else {
             showUserMessage(.info, title: "No Matches")
             return
         }
-
-        uiState.focusedSubtitleSegmentIndex = matchIndex
+        uiState.focusedSubtitleSegmentIndex = match.index
     }
 
     func replaceNextSubtitleMatch() {
-        let query = uiState.subtitleSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = prepareSubtitleSearch()
         guard !query.isEmpty else {
             showUserMessage(.warning, title: "Search Text Required")
             return
         }
-
-        let startIndex = uiState.focusedSubtitleSegmentIndex ?? 0
-        let orderedIndices = Array(transcriptionState.confirmedSegments.indices[startIndex...]) +
-            Array(transcriptionState.confirmedSegments.indices[..<startIndex])
-
-        guard let matchIndex = orderedIndices.first(where: { index in
-            transcriptionState.confirmedSegments[index].text.range(
-                of: query,
-                options: [.caseInsensitive, .diacriticInsensitive]
-            ) != nil
-        }) else {
+        guard let match = nextSubtitleMatch(query, includingFocus: true) else {
             showUserMessage(.info, title: "No Matches")
             return
         }
 
-        guard let updatedText = Self.replacingFirstMatch(
-            in: transcriptionState.confirmedSegments[matchIndex].text,
-            searchText: query,
-            replacementText: uiState.subtitleReplaceText
-        ) else { return }
-
-        updateTranscriptionSegmentText(at: matchIndex, text: updatedText)
-        uiState.focusedSubtitleSegmentIndex = matchIndex
+        var segments = transcriptionState.confirmedSegments
+        var text = segments[match.index].text
+        text.replaceSubrange(match.range, with: uiState.subtitleReplaceText)
+        if text != segments[match.index].text {
+            segments[match.index].text = text
+            segments[match.index].words = nil
+            replaceTranscriptionSegments(segments)
+        }
+        uiState.focusedSubtitleSegmentIndex = match.index
     }
 
     func replaceAllSubtitleMatches() {
-        let query = uiState.subtitleSearchText.trimmingCharacters(in: .whitespacesAndNewlines)
+        let query = prepareSubtitleSearch()
         guard !query.isEmpty else {
             showUserMessage(.warning, title: "Search Text Required")
             return
@@ -3967,223 +4228,81 @@ class ContentViewModel: ObservableObject {
     }
 
     func focusSubtitleIssue(_ issue: SubtitleQualityIssue) {
-        uiState.showSubtitleReview = false
+        guard transcriptionState.confirmedSegments.indices.contains(issue.segmentIndex) else { return }
+        uiState.subtitleReviewIsForExport = false
         uiState.isSubtitleEditing = true
-        uiState.focusedSubtitleSegmentIndex = issue.segmentIndex
+        selectSubtitle(at: issue.segmentIndex)
     }
 
-    func applySubtitleReviewQuickFixes() {
-        let fixedCount = applySubtitleQualityQuickFixes()
-        if fixedCount > 0 {
-            showUserMessage(
-                .success,
-                title: "Subtitle Fixes Applied",
-                detail: "\(fixedCount) quick fix(es) applied. Review the remaining issues before export."
-            )
-        } else {
-            showUserMessage(
-                .info,
-                title: "No Quick Fixes Available",
-                detail: "Open the listed segment to adjust it manually."
-            )
+    func selectSubtitle(at index: Int) {
+        guard transcriptionState.confirmedSegments.indices.contains(index) else { return }
+        uiState.focusedSubtitleSegmentIndex = index
+        if canPlayImportedAudio {
+            seekToPosition(TimeInterval(transcriptionState.confirmedSegments[index].start))
         }
+    }
+
+    func applyDictionary(_ dictionary: CaptionDictionary) {
+        var segments = transcriptionState.confirmedSegments
+        for index in segments.indices {
+            let corrected = dictionary.corrected(segments[index].text)
+            guard corrected != segments[index].text else { continue }
+            segments[index].text = corrected
+            segments[index].words = nil
+        }
+        replaceTranscriptionSegments(segments)
+    }
+
+    private func subtitleQuickFixSource(_ scope: SubtitleQuickFixPlan.Scope) -> SubtitleQuickFixPlan.Source {
+        SubtitleQuickFixPlan.Source(
+            documentID: transcriptionResult.map { ObjectIdentifier($0) },
+            segments: transcriptionState.confirmedSegments,
+            assignments: transcriptionState.speakerAssignments,
+            filter: scope == .currentFilter ? uiState.subtitleIssueFilter : nil,
+            issues: scope == .currentFilter
+                ? (uiState.subtitleReviewIsForExport ? exportReviewIssues : uiState.subtitleQualityIssues)
+                : []
+        )
+    }
+
+    func previewSubtitleQuickFixes(scope: SubtitleQuickFixPlan.Scope) -> SubtitleQuickFixPlan {
+        SubtitleQuickFixPlan(source: subtitleQuickFixSource(scope))
+    }
+
+    func applySubtitleReviewQuickFixes(_ preview: SubtitleQuickFixPlan) -> Bool {
+        guard applySubtitleQualityQuickFixes(preview) > 0 else { return false }
+        showUserMessage(.success, title: "Subtitle Fixes Applied")
+        return true
     }
 
     @discardableResult
-    func applySubtitleQualityQuickFixes() -> Int {
-        refreshSubtitleQualityIssues()
-        guard !transcriptionState.confirmedSegments.isEmpty else { return 0 }
-
-        var segments = transcriptionState.confirmedSegments
-        var assignments = Self.normalizedSpeakerAssignments(
-            transcriptionState.speakerAssignments,
-            count: segments.count
+    func applySubtitleQualityQuickFixes(_ preview: SubtitleQuickFixPlan? = nil) -> Int {
+        guard !audioState.isTranscribing, !isSpeakerDiarizationBusy else { return 0 }
+        let plan = preview ?? previewSubtitleQuickFixes(
+            scope: uiState.subtitleIssueFilter == .all ? .all : .currentFilter
         )
-        var fixedCount = 0
-
-        fixedCount += Self.trimAndRemoveEmptySegments(
-            segments: &segments,
-            assignments: &assignments
+        guard !plan.changes.isEmpty, plan.source == subtitleQuickFixSource(plan.scope) else { return 0 }
+        let output = plan.materialize()
+        replaceTranscriptionSegments(
+            output.segments, assignments: output.assignments, remapFocus: plan.remappedFocus
         )
-        fixedCount += Self.normalizeSubtitleTimings(segments: &segments)
-        fixedCount += Self.splitReadableLongSegments(
-            segments: &segments,
-            assignments: &assignments
-        )
-
-        guard fixedCount > 0 else {
-            refreshSubtitleQualityIssues()
-            return 0
-        }
-
-        registerSubtitleUndo()
-        transcriptionState.confirmedSegments = segments
-        transcriptionState.speakerAssignments = Self.normalizedSpeakerAssignments(
-            assignments,
-            count: segments.count
-        )
-        transcriptionResult?.segments = segments
-        transcriptionResult?.text = segments.map(\.text).joined(separator: " ")
-        refreshSubtitleQualityIssues()
-        return fixedCount
+        return plan.fixCount
     }
-
-    private static func trimAndRemoveEmptySegments(
-        segments: inout [TranscriptionSegment],
-        assignments: inout [SpeakerSegmentAssignment?]
-    ) -> Int {
-        var fixedCount = 0
-        var keptSegments: [TranscriptionSegment] = []
-        var keptAssignments: [SpeakerSegmentAssignment?] = []
-        keptSegments.reserveCapacity(segments.count)
-        keptAssignments.reserveCapacity(assignments.count)
-
-        for index in segments.indices {
-            var segment = segments[index]
-            let trimmedText = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if trimmedText != segment.text {
-                segment.text = trimmedText
-                segment.words = nil
-                fixedCount += 1
-            }
-
-            if trimmedText.isEmpty {
-                fixedCount += 1
-                continue
-            }
-
-            keptSegments.append(segment)
-            keptAssignments.append(assignments.indices.contains(index) ? assignments[index] : nil)
-        }
-
-        segments = keptSegments
-        assignments = keptAssignments
-        return fixedCount
-    }
-
-    private static func normalizeSubtitleTimings(segments: inout [TranscriptionSegment]) -> Int {
-        guard !segments.isEmpty else { return 0 }
-
-        var fixedCount = 0
-        for index in segments.indices {
-            var segment = segments[index]
-            if segment.end <= segment.start {
-                let targetEnd = segment.start + SubtitleQualityChecker.minDuration
-                if index < segments.index(before: segments.endIndex),
-                   segments[index + 1].start > segment.start {
-                    segment.end = min(targetEnd, segments[index + 1].start)
-                } else {
-                    segment.end = targetEnd
-                }
-                segment.words = nil
-                fixedCount += 1
-            }
-
-            if index < segments.index(before: segments.endIndex),
-               segment.end > segments[index + 1].start,
-               segments[index + 1].start > segment.start {
-                segment.end = segments[index + 1].start
-                segment.words = nil
-                fixedCount += 1
-            }
-
-            segments[index] = segment
-        }
-
-        return fixedCount
-    }
-
-    private static func splitReadableLongSegments(
-        segments: inout [TranscriptionSegment],
-        assignments: inout [SpeakerSegmentAssignment?]
-    ) -> Int {
-        var fixedCount = 0
-        var index = segments.startIndex
-
-        while index < segments.endIndex {
-            let segment = segments[index]
-            let duration = segment.end - segment.start
-            let trimmedText = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            let readableCharacterCount = trimmedText.filter { !$0.isWhitespace }.count
-            let charactersPerSecond = duration > 0 ?
-                Float(readableCharacterCount) / duration : 0
-            let needsSplit = duration > SubtitleQualityChecker.maxDuration ||
-                trimmedText.count > SubtitleQualityChecker.maxTotalLength ||
-                trimmedText.split(whereSeparator: \.isNewline).contains {
-                    $0.count > SubtitleQualityChecker.maxLineLength
-                } ||
-                charactersPerSecond > SubtitleQualityChecker.maxCharactersPerSecond
-
-            guard needsSplit,
-                  duration >= SubtitleQualityChecker.minDuration * 2,
-                  let splitText = splitSubtitleText(trimmedText) else {
-                index += 1
-                continue
-            }
-
-            let midpoint = segment.start + duration / 2
-            let firstSegment = TranscriptionSegment(
-                start: segment.start,
-                end: midpoint,
-                text: splitText.first
-            )
-            let secondSegment = TranscriptionSegment(
-                start: midpoint,
-                end: segment.end,
-                text: splitText.second
-            )
-            let assignment = assignments.indices.contains(index) ? assignments[index] : nil
-
-            segments.replaceSubrange(index ... index, with: [firstSegment, secondSegment])
-            assignments.replaceSubrange(index ... index, with: [assignment, assignment])
-            fixedCount += 1
-            index += 2
-        }
-
-        return fixedCount
-    }
-
 
     func splitTranscriptionSegment(at index: Int) {
         guard transcriptionState.confirmedSegments.indices.contains(index) else { return }
         let segment = transcriptionState.confirmedSegments[index]
-        let duration = segment.end - segment.start
-        guard duration > 0,
-              let splitText = Self.splitSubtitleText(segment.text) else {
+        guard let parts = segment.splitForSubtitleEditing(automatic: false) else {
             showUserMessage(.warning, title: "Split Unavailable")
             return
         }
-        if let parts = SpeakerAssignmentMapper.splitAtWordBoundary(
-            segment, near: segment.start + duration / 2
-        ) {
-            var segments = transcriptionState.confirmedSegments
-            segments.replaceSubrange(index ... index, with: parts)
-            for index in segments.indices { segments[index].id = index }
-            replaceTranscriptionSegments(segments)
-            return
-        }
-
-        let midpoint = segment.start + duration / 2
-        let firstSegment = TranscriptionSegment(
-            start: segment.start,
-            end: midpoint,
-            text: splitText.first
-        )
-        let secondSegment = TranscriptionSegment(
-            start: midpoint,
-            end: segment.end,
-            text: splitText.second
-        )
-
-        var segments = transcriptionState.confirmedSegments
-        segments.replaceSubrange(index ... index, with: [firstSegment, secondSegment])
-        replaceTranscriptionSegments(segments)
+        replaceSubtitleRange(index ... index, with: parts, speaker: speakerAssignment(forSegmentAt: index))
     }
 
     func mergeTranscriptionSegment(at index: Int, withNext: Bool) {
+        guard transcriptionState.confirmedSegments.indices.contains(index) else { return }
         let neighborIndex = withNext ? index + 1 : index - 1
-        guard transcriptionState.confirmedSegments.indices.contains(index),
-              transcriptionState.confirmedSegments.indices.contains(neighborIndex) else {
+        guard transcriptionState.confirmedSegments.indices.contains(neighborIndex) else {
             showUserMessage(.warning, title: "Merge Unavailable")
             return
         }
@@ -4192,130 +4311,127 @@ class ContentViewModel: ObservableObject {
         let secondIndex = max(index, neighborIndex)
         let first = transcriptionState.confirmedSegments[firstIndex]
         let second = transcriptionState.confirmedSegments[secondIndex]
-        let mergedText = [first.text, second.text]
-            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
-            .filter { !$0.isEmpty }
-            .joined(separator: " ")
-
-        let mergedSegment = TranscriptionSegment(
+        let firstText = first.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let secondText = second.text.trimmingCharacters(in: .whitespacesAndNewlines)
+        let mergedText = [firstText, secondText].filter { !$0.isEmpty }.joined(separator: " ")
+        var merged = TranscriptionSegment(
+            id: first.id,
             start: min(first.start, second.start),
             end: max(first.end, second.end),
             text: mergedText
         )
+        if firstText.isEmpty {
+            merged.words = second.words
+        } else if secondText.isEmpty {
+            merged.words = first.words
+        } else if let left = first.words, let right = second.words,
+                  let last = left.last, let next = right.first, last.end <= next.start {
+            merged.words = left + right
+        }
 
-        var segments = transcriptionState.confirmedSegments
-        segments.replaceSubrange(firstIndex ... secondIndex, with: [mergedSegment])
-        replaceTranscriptionSegments(segments)
+        let left = speakerAssignment(forSegmentAt: firstIndex)
+        let right = speakerAssignment(forSegmentAt: secondIndex)
+        let speaker = left == right ? left : SpeakerAssignmentMapper.preservedAssignments(
+            for: [merged], from: [first, second], assignments: [left, right]
+        )[0]
+        replaceSubtitleRange(firstIndex ... secondIndex, with: [merged], speaker: speaker)
     }
 
     func nudgeTranscriptionSegment(at index: Int, by seconds: Float) {
-        guard transcriptionState.confirmedSegments.indices.contains(index) else { return }
-
-        var segments = transcriptionState.confirmedSegments
+        let segments = transcriptionState.confirmedSegments
+        guard segments.indices.contains(index) else { return }
         var segment = segments[index]
         let duration = max(0.1, segment.end - segment.start)
         let lowerBound = index == 0 ? Float(0) : segments[index - 1].end
         let upperBound = index < segments.count - 1 ?
             max(lowerBound, segments[index + 1].start - duration) :
             Float.greatestFiniteMagnitude
-        let newStart = min(max(segment.start + seconds, lowerBound), upperBound)
-
-        segment.start = newStart
-        segment.end = newStart + duration
-        segment.words = nil
-        segments[index] = segment
-        replaceTranscriptionSegments(segments)
+        segment.start = min(max(segment.start + seconds, lowerBound), upperBound)
+        segment.end = segment.start + duration
+        replaceSubtitleTiming(at: index, with: segment)
     }
 
     func adjustTranscriptionSegmentStart(at index: Int, by seconds: Float) {
         guard transcriptionState.confirmedSegments.indices.contains(index) else { return }
-
-        var segments = transcriptionState.confirmedSegments
-        var segment = segments[index]
-        let lowerBound = index == 0 ? Float(0) : segments[index - 1].end
-        let upperBound = segment.end - 0.1
-        segment.start = min(max(segment.start + seconds, lowerBound), upperBound)
-        segment.words = nil
-        segments[index] = segment
-        replaceTranscriptionSegments(segments)
+        setTranscriptionSegmentStart(at: index, to: transcriptionState.confirmedSegments[index].start + seconds)
     }
 
     func adjustTranscriptionSegmentEnd(at index: Int, by seconds: Float) {
         guard transcriptionState.confirmedSegments.indices.contains(index) else { return }
-
-        var segments = transcriptionState.confirmedSegments
-        var segment = segments[index]
-        let lowerBound = segment.start + 0.1
-        let upperBound = index < segments.count - 1 ?
-            segments[index + 1].start :
-            Float.greatestFiniteMagnitude
-        segment.end = min(max(segment.end + seconds, lowerBound), upperBound)
-        segment.words = nil
-        segments[index] = segment
-        replaceTranscriptionSegments(segments)
+        setTranscriptionSegmentEnd(at: index, to: transcriptionState.confirmedSegments[index].end + seconds)
     }
 
     func setTranscriptionSegmentStart(at index: Int, to seconds: Float) {
-        guard transcriptionState.confirmedSegments.indices.contains(index) else { return }
-
-        var segments = transcriptionState.confirmedSegments
+        let segments = transcriptionState.confirmedSegments
+        guard segments.indices.contains(index) else { return }
         var segment = segments[index]
         let lowerBound = index == 0 ? Float(0) : segments[index - 1].end
-        let upperBound = segment.end - 0.1
-        segment.start = min(max(seconds, lowerBound), upperBound)
-        segment.words = nil
-        segments[index] = segment
-        replaceTranscriptionSegments(segments)
+        segment.start = min(max(seconds, lowerBound), segment.end - 0.1)
+        replaceSubtitleTiming(at: index, with: segment)
     }
 
     func setTranscriptionSegmentEnd(at index: Int, to seconds: Float) {
-        guard transcriptionState.confirmedSegments.indices.contains(index) else { return }
-
-        var segments = transcriptionState.confirmedSegments
+        let segments = transcriptionState.confirmedSegments
+        guard segments.indices.contains(index) else { return }
         var segment = segments[index]
-        let lowerBound = segment.start + 0.1
         let upperBound = index < segments.count - 1 ?
             segments[index + 1].start :
             Float.greatestFiniteMagnitude
-        segment.end = min(max(seconds, lowerBound), upperBound)
-        segment.words = nil
-        segments[index] = segment
+        segment.end = min(max(seconds, segment.start + 0.1), upperBound)
+        replaceSubtitleTiming(at: index, with: segment)
+    }
+
+    private func replaceSubtitleTiming(at index: Int, with cue: TranscriptionSegment) {
+        var segments = transcriptionState.confirmedSegments
+        guard cue.start != segments[index].start || cue.end != segments[index].end else { return }
+        var updated = cue
+        updated.discardClippedWordTimings()
+        segments[index] = updated
         replaceTranscriptionSegments(segments)
     }
 
     func deleteTranscriptionSegment(at index: Int) {
         guard transcriptionState.confirmedSegments.indices.contains(index) else { return }
-
-        var segments = transcriptionState.confirmedSegments
-        segments.remove(at: index)
-        replaceTranscriptionSegments(segments)
+        replaceSubtitleRange(index ... index, with: [], speaker: nil)
     }
 
-    private func replaceTranscriptionSegments(_ segments: [TranscriptionSegment]) {
-        guard segments != transcriptionState.confirmedSegments else { return }
-        registerSubtitleUndo()
-        let previousSegments = transcriptionState.confirmedSegments
-        let previousAssignments = transcriptionState.speakerAssignments
-        transcriptionState.confirmedSegments = segments
-        if previousAssignments.allSatisfy({ $0 == nil }) {
-            transcriptionState.speakerAssignments = Array(repeating: nil, count: segments.count)
-        } else if Self.segmentTimingsMatch(previousSegments, segments) {
-            transcriptionState.speakerAssignments = Self.normalizedSpeakerAssignments(
-                previousAssignments,
-                count: segments.count
-            )
-        } else {
-            transcriptionState.speakerAssignments = SpeakerAssignmentMapper.preservedAssignments(
-                for: segments,
-                from: previousSegments,
-                assignments: previousAssignments
-            )
+    private func replaceSubtitleRange(
+        _ range: ClosedRange<Int>,
+        with replacements: [TranscriptionSegment],
+        speaker: SpeakerSegmentAssignment?
+    ) {
+        var segments = transcriptionState.confirmedSegments
+        var assignments = Self.normalizedSpeakerAssignments(
+            transcriptionState.speakerAssignments, count: segments.count
+        )
+        segments.replaceSubrange(range, with: replacements)
+        assignments.replaceSubrange(range, with: repeatElement(speaker, count: replacements.count))
+        if replacements.count > 1 {
+            for index in segments.indices { segments[index].id = index }
         }
+        replaceTranscriptionSegments(segments, assignments: assignments) { index in
+            if index < range.lowerBound { return index }
+            if range.contains(index) { return range.lowerBound }
+            return index - range.count + replacements.count
+        }
+    }
+
+    private func replaceTranscriptionSegments(
+        _ segments: [TranscriptionSegment],
+        assignments: [SpeakerSegmentAssignment?]? = nil,
+        remapFocus: (Int) -> Int = { $0 }
+    ) {
+        guard segments != transcriptionState.confirmedSegments else { return }
+        let focused = validSubtitleFocus.map(remapFocus)
+        registerSubtitleUndo()
+        transcriptionState.confirmedSegments = segments
+        transcriptionState.speakerAssignments = assignments ?? Self.normalizedSpeakerAssignments(
+            transcriptionState.speakerAssignments, count: segments.count
+        )
         transcriptionResult?.segments = segments
         transcriptionResult?.text = segments.map(\.text).joined(separator: " ")
-        if let focused = uiState.focusedSubtitleSegmentIndex, !segments.indices.contains(focused) {
-            uiState.focusedSubtitleSegmentIndex = segments.indices.last
-        }
+        // A deleted selection moves to its successor, or to the previous cue at the end.
+        uiState.focusedSubtitleSegmentIndex = segments.isEmpty ? nil : focused.map { min($0, segments.count - 1) }
         refreshSubtitleQualityIssues()
     }
 
@@ -4343,96 +4459,37 @@ class ContentViewModel: ObservableObject {
         _ assignments: [SpeakerSegmentAssignment?],
         count: Int
     ) -> [SpeakerSegmentAssignment?] {
-        if assignments.count >= count {
-            return Array(assignments.prefix(count))
-        }
+        if assignments.count == count { return assignments }
+        if assignments.count > count { return Array(assignments.prefix(count)) }
         return assignments + Array(repeating: nil, count: count - assignments.count)
     }
 
-    private static func segmentTimingsMatch(
-        _ lhs: [TranscriptionSegment],
-        _ rhs: [TranscriptionSegment]
-    ) -> Bool {
-        guard lhs.count == rhs.count else { return false }
-        for index in lhs.indices where lhs[index].start != rhs[index].start || lhs[index].end != rhs[index].end {
-            return false
-        }
-        return true
-    }
-
-    private static func splitSubtitleText(_ text: String) -> (first: String, second: String)? {
-        let trimmedText = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmedText.count > 1 else { return nil }
-
-        let midpointOffset = trimmedText.count / 2
-        let midpoint = trimmedText.index(trimmedText.startIndex, offsetBy: midpointOffset)
-
-        let splitIndex = trimmedText[midpoint...].firstIndex(where: \.isWhitespace) ??
-            trimmedText[..<midpoint].lastIndex(where: \.isWhitespace) ??
-            midpoint
-
-        let secondStart = trimmedText[splitIndex].isWhitespace ?
-            trimmedText.index(after: splitIndex) : splitIndex
-        let first = String(trimmedText[..<splitIndex])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        let second = String(trimmedText[secondStart...])
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-
-        guard !first.isEmpty, !second.isEmpty else { return nil }
-        return (first, second)
-    }
-
-    private static func replacingFirstMatch(
-        in text: String,
-        searchText: String,
-        replacementText: String
-    ) -> String? {
-        guard let range = text.range(
-            of: searchText,
-            options: [.caseInsensitive, .diacriticInsensitive]
-        ) else { return nil }
-
-        var updatedText = text
-        updatedText.replaceSubrange(range, with: replacementText)
-        return updatedText
-    }
-
-    static func wrappedSubtitleText(
+    nonisolated static func wrappedSubtitleText(
         _ text: String,
         maxLineLength: Int,
         maxLines: Int
     ) -> String {
-        let words = text
-            .replacingOccurrences(of: "\n", with: " ")
-            .split(whereSeparator: \.isWhitespace)
-            .map(String.init)
-        guard !words.isEmpty else { return "" }
-
-        var lines: [String] = []
-        var currentLine = ""
-
-        for word in words {
-            if currentLine.isEmpty {
-                currentLine = word
-            } else if currentLine.count + 1 + word.count <= maxLineLength {
-                currentLine += " \(word)"
-            } else {
-                lines.append(currentLine)
-                currentLine = word
+        guard text.contains(where: \.isWhitespace) else { return text }
+        var wrapped = ""
+        var length = 0
+        var line = 1
+        for word in text.split(whereSeparator: \.isWhitespace) {
+            let count = word.count
+            if length > 0 {
+                if length + 1 + count > maxLineLength && (maxLines <= 0 || line < maxLines) {
+                    wrapped.append("\n")
+                    line += 1
+                    length = 0
+                } else {
+                    // Keep overflow visible on the last line; review warns instead of truncating it.
+                    wrapped.append(" ")
+                    length += 1
+                }
             }
+            wrapped.append(contentsOf: word)
+            length += count
         }
-
-        if !currentLine.isEmpty {
-            lines.append(currentLine)
-        }
-
-        guard lines.count > maxLines, maxLines > 0 else {
-            return lines.joined(separator: "\n")
-        }
-
-        let visibleLines = Array(lines.prefix(maxLines - 1))
-        let remainingText = lines.dropFirst(maxLines - 1).joined(separator: " ")
-        return (visibleLines + [remainingText]).joined(separator: "\n")
+        return wrapped
     }
 
     /// 오디오 샘플 전사
@@ -4545,6 +4602,19 @@ class ContentViewModel: ObservableObject {
         playImportedAudio(until: endTime)
     }
 
+    func toggleSegmentRepeat(at index: Int) {
+        if repeatingSegment != nil {
+            pauseImportedAudio()
+            return
+        }
+        guard canPlayImportedAudio, transcriptionState.confirmedSegments.indices.contains(index) else { return }
+        pauseImportedAudio()
+        playTranscriptionSegment(at: index)
+        guard audioState.isPlaying, let end = playbackSegmentEnd else { return }
+        let start = audioPlaybackState.currentPlayerTime
+        if start < end { repeatingSegment = start ..< end }
+    }
+
     func playTranscriptionSegment(at index: Int) {
         guard transcriptionState.confirmedSegments.indices.contains(index) else { return }
         let segment = transcriptionState.confirmedSegments[index]
@@ -4564,7 +4634,12 @@ class ContentViewModel: ObservableObject {
                     self?.invalidatePlaybackTimer()
                     return
                 }
-                if let end = self.playbackSegmentEnd, player.currentTime >= end {
+                if let end = self.playbackSegmentEnd, player.currentTime >= end || !player.isPlaying {
+                    if let range = self.repeatingSegment {
+                        player.currentTime = range.lowerBound
+                        self.audioPlaybackState.currentPlayerTime = range.lowerBound
+                        if player.isPlaying || player.play() { return }
+                    }
                     self.pauseImportedAudio()
                     player.currentTime = end
                     self.audioPlaybackState.currentPlayerTime = end
@@ -4627,6 +4702,7 @@ class ContentViewModel: ObservableObject {
 
     func pauseImportedAudio() {
         playbackSegmentEnd = nil
+        if repeatingSegment != nil { repeatingSegment = nil }
         audioPlayer?.pause()
         audioState.isPlaying = false
         invalidatePlaybackTimer()
@@ -4634,6 +4710,7 @@ class ContentViewModel: ObservableObject {
 
     func stopImportedAudio() {
         playbackSegmentEnd = nil
+        if repeatingSegment != nil { repeatingSegment = nil }
         audioPlayer?.stop()
         audioPlayer?.currentTime = 0
         audioPlaybackState.currentPlayerTime = 0
@@ -4645,6 +4722,7 @@ class ContentViewModel: ObservableObject {
     func seekToPosition(_ position: Double) {
         guard position.isFinite, prepareAudioPlayer(), let player = audioPlayer else { return }
         playbackSegmentEnd = nil
+        if repeatingSegment != nil { repeatingSegment = nil }
         let clampedPosition = max(0, min(position, player.duration))
         player.currentTime = clampedPosition
         audioPlaybackState.currentPlayerTime = clampedPosition
@@ -4720,8 +4798,8 @@ class ContentViewModel: ObservableObject {
         audioState.isWaveformProcessing = false
         audioState.totalDuration = 0
         audioPlaybackState.currentPlayerTime = 0
-        stopSourceAudioAccessIfNeeded()
-        print("Imported audio removed from app.")
+        audioPlayer = nil
+        activeSourceAudioAccess = nil
     }
 
     /// 이전 오디오 임시 파일 정리
@@ -4741,14 +4819,9 @@ class ContentViewModel: ObservableObject {
         }
     }
 
-    private func stopSourceAudioAccessIfNeeded() {
-        activeSourceAudioAccessURL?.stopAccessingSecurityScopedResource()
-        activeSourceAudioAccessURL = nil
-    }
-
     /// 앱이 직접 만든 오래된 임시 오디오 파일만 정리
     private func cleanupStaleTemporaryAudioFiles() {
-        let tempDirectoryURL = Self.appTemporaryAudioDirectoryURL()
+        let tempDirectoryURL = MediaImportService.temporaryDirectory
         let preservedURLs = audioState.temporaryAudioURL.map { Set([$0]) } ?? []
 
         do {
@@ -4770,13 +4843,12 @@ class ContentViewModel: ObservableObject {
 
     /// 앱 시작 시 이전 세션의 오래된 임시 파일 정리
     func performStartupCleanup() async {
-        print("Starting startup cleanup...")
-
-        // 1. 현재 세션의 오디오 임시 파일 정리
-        cleanupPreviousAudioFile()
         cleanupStaleTemporaryAudioFiles()
-
-        print("Startup cleanup completed")
+        // A reopened window retains the document, not the old temporary file or access scope.
+        if audioState.importedAudioURL == nil, audioState.sourceAudioURL != nil,
+           projectMovieTask == nil, activeAudioImportID == nil {
+            restoreSourceAudio(showMessage: false)
+        }
     }
 
     /// 오디오 파일에서 파형 데이터를 생성 (RMS 기반 계산 예시)
@@ -4932,13 +5004,60 @@ class ContentViewModel: ObservableObject {
 
     // MARK: - Export Service 호출
 
+    var exportRequest: SubtitleExportRequest {
+        SubtitleExportRequest(
+            segments: transcriptionState.confirmedSegments,
+            assignments: transcriptionState.speakerAssignments,
+            speakerNames: transcriptionState.speakerNames,
+            documentIssues: uiState.subtitleQualityIssues,
+            format: selectedExportFileType, preset: selectedExportPreset,
+            includeLabels: includeSpeakerLabelsInExport, wordOutput: enableWordTimestamp
+        )
+    }
+
+    var exportFrameRateIsValid: Bool {
+        selectedExportFileType != .fcpxml ||
+            (!exportFrameRateInputIsInvalid && WriteFCPXML.accepts(frameRate: frameRate))
+    }
+
+    var currentExportPreview: SubtitleExportPlan? {
+        guard let exportPreview, exportPreview.request == exportRequest else { return nil }
+        return exportPreview
+    }
+
+    var exportReviewIssues: [SubtitleQualityIssue] {
+        currentExportPreview?.reviewIssues ?? uiState.subtitleQualityIssues
+    }
+
+    var exportPreviewBlocksExport: Bool {
+        guard let preview = currentExportPreview else { return true }
+        return preview.hasInvalidTiming || preview.cues.isEmpty || !exportFrameRateIsValid ||
+            transcriptionResult == nil || isExporting || audioState.isTranscribing
+    }
+
+    var exportPreviewHasWarnings: Bool {
+        guard let preview = currentExportPreview else { return false }
+        return !preview.overflowCues.isEmpty || !preview.fallbackCues.isEmpty
+    }
+
+    func prepareExportPreview(for request: SubtitleExportRequest) async {
+        guard exportPreview?.request != request,
+              let preview = await request.prepare(), !Task.isCancelled,
+              request == exportRequest else { return }
+        exportPreview = preview
+    }
+
+    func clearExportPreview() {
+        exportPreview = nil
+        exportFrameRateInputIsInvalid = false
+    }
+
     func exportTranscription(
         skipQualityReview: Bool = false,
         exporter: ((TranscriptionResult, String, Double) async -> ExportOutcome)? = nil
     ) async {
-        guard !isExporting, !audioState.isTranscribing else { return }
-        guard selectedExportFileType != .fcpxml ||
-            (frameRate.isFinite && (1 ... 240).contains(frameRate)) else {
+        guard !isExporting, !audioState.isTranscribing, !isBatchTranscribing else { return }
+        guard exportFrameRateIsValid else {
             showUserMessage(.warning, title: "Frame rate must be between 1 and 240.")
             return
         }
@@ -4952,100 +5071,42 @@ class ContentViewModel: ObservableObject {
             return
         }
 
-        let qualityIssues = refreshSubtitleQualityIssues()
-        let hasBlockingIssues = qualityIssues.contains { $0.severity == .error }
-        if hasBlockingIssues || (!skipQualityReview && !qualityIssues.isEmpty) {
+        refreshSubtitleQualityIssues()
+        isExporting = true
+        defer { isExporting = false }
+
+        let request = exportRequest
+        let output: SubtitleExportPlan
+        if let exportPreview, exportPreview.request == request {
+            output = exportPreview
+        } else {
+            // Direct exports and a just-dismissed sheet use the same preparation as the preview.
+            guard let prepared = await request.prepare(), !Task.isCancelled,
+                  result === transcriptionResult, request == exportRequest,
+                  exportFrameRateIsValid, !audioState.isTranscribing,
+                  !transcriptionState.speakerDiarization.isRunning else { return }
+            output = prepared
+        }
+
+        let hasBlockingIssues = output.hasInvalidTiming || output.reviewIssues.contains { $0.severity == .error }
+        if hasBlockingIssues || (!skipQualityReview && (!output.reviewIssues.isEmpty || !output.fallbackCues.isEmpty)) {
             uiState.subtitleReviewIsForExport = true
             uiState.showSubtitleReview = true
             showUserMessage(
                 hasBlockingIssues ? .error : .warning,
-                title: hasBlockingIssues ? "Fix Required Before Export" : "Review Subtitles Before Export",
-                detail: "\(qualityIssues.count) subtitle quality issue(s) found."
+                title: hasBlockingIssues ? "Fix Required Before Export" : "Review Subtitles Before Export"
             )
             return
         }
-
-        // Export 시작 (언어 메뉴 비활성화)
-        isExporting = true
-        defer {
-            // Export 완료 후 항상 실행
-            isExporting = false
-        }
-
-        // 세그먼트와 단어 처리: 앞뒤 공백 제거 후 빈 세그먼트 제거 등
-        var cleanSegments: [TranscriptionSegment] = []
-        let exportPreset = selectedExportPreset
-        let usesCaptionLayout = selectedExportFileType.supportsCaptionLayout
-        for (index, segment) in transcriptionState.confirmedSegments.enumerated() {
-            var cleanSegment = segment
-            let speakerAssignment = speakerAssignment(forSegmentAt: index)
-            cleanSegment.text = SpeakerLabelFormatter.prefixedText(
-                segment.text,
-                assignment: speakerAssignment,
-                speakerName: speakerDisplayName(for: speakerAssignment),
-                includeSpeakerLabel: includeSpeakerLabelsInExport
-            )
-            // Alignment is retained for editing/recovery; per-word output is a separate preference.
-            if usesCaptionLayout, !enableWordTimestamp {
-                cleanSegment.words = nil
-            }
-            if usesCaptionLayout {
-                cleanSegment.text = Self.wrappedSubtitleText(
-                    cleanSegment.text,
-                    maxLineLength: exportPreset.maxLineLength,
-                    maxLines: exportPreset.maxLines
-                )
-            }
-            if usesCaptionLayout, enableWordTimestamp, let words = segment.words {
-                var cleanWords: [WordTiming] = []
-                for word in words {
-                    var cleanWord = word
-                    let wordText = word.word.trimmingCharacters(in: .whitespacesAndNewlines)
-                    guard !wordText.isEmpty else { continue }
-                    cleanWord.word = Self.wrappedSubtitleText(
-                        SpeakerLabelFormatter.prefixedText(
-                            wordText,
-                            assignment: speakerAssignment,
-                            speakerName: speakerDisplayName(for: speakerAssignment),
-                            includeSpeakerLabel: includeSpeakerLabelsInExport
-                        ),
-                        maxLineLength: exportPreset.maxLineLength,
-                        maxLines: exportPreset.maxLines
-                    )
-                    if !cleanWord.word.isEmpty {
-                        cleanWords.append(cleanWord)
-                    }
-                }
-                cleanSegment.words = cleanWords.isEmpty ? nil : cleanWords
-            }
-            if !cleanSegment.text.isEmpty || (cleanSegment.words?.isEmpty == false) {
-                cleanSegments.append(cleanSegment)
-            }
-        }
-        cleanSegments.sort { $0.start < $1.start }
-        guard !cleanSegments.isEmpty else {
+        guard !output.segments.isEmpty else {
             showUserMessage(.warning, title: "Nothing to Export", detail: "All segments are empty.")
             return
         }
 
-        // 세그먼트 간 겹침 조정
-        if cleanSegments.count > 1 {
-            for i in 0 ..< (cleanSegments.count - 1) {
-                // Preserve both positive spans when captions begin together.
-                if cleanSegments[i].end > cleanSegments[i + 1].start,
-                   cleanSegments[i + 1].start > cleanSegments[i].start {
-                    cleanSegments[i].end = cleanSegments[i + 1].start
-                }
-            }
-        }
-
-        // ExportService의 writer 분기 처리를 사용하여 파일 내보내기
         let exportResult = TranscriptionResult(
-            text: cleanSegments.map(\.text).joined(separator: " "),
-            segments: cleanSegments,
-            language: result.language,
-            timings: result.timings,
-            seekTime: result.seekTime
+            text: output.segments.lazy.map(\.text).joined(separator: " "),
+            segments: output.segments, language: result.language,
+            timings: result.timings, seekTime: result.seekTime
         )
         // The exporter can suspend while the user opens or edits another document.
         let sidecar = makeCurrentProjectSidecar()
@@ -5055,19 +5116,14 @@ class ContentViewModel: ObservableObject {
         } else {
             outcome = await ExportService.exportTranscriptionResult(
                 result: exportResult, defaultFileName: audioState.audioFileName,
-                frameRate: frameRate, fileType: selectedExportFileType
+                frameRate: frameRate, fileType: request.format, revealInFinder: revealExportInFinder
             )
         }
 
         switch outcome {
         case let .success(path):
             do {
-                let exportURL: URL
-                if let fileURL = URL(string: path), fileURL.isFileURL {
-                    exportURL = fileURL
-                } else {
-                    exportURL = URL(fileURLWithPath: path)
-                }
+                let exportURL = ExportService.outputURL(for: path)
                 let sidecarURL = try sidecar.map {
                     try CaptionMateSidecarService.write($0, nextToMediaURL: exportURL)
                 }
@@ -5089,35 +5145,39 @@ class ContentViewModel: ObservableObject {
 
     // MARK: - Drag and drop
 
-    /// 파일 드래그 앤 드롭 메소드
+    /// Start loading every provider during the drop; their callbacks may arrive in any order.
     func handleDroppedFiles(providers: [NSItemProvider]) {
-        // 첫 번째 파일만 처리
-        guard let provider = providers.first, confirmDiscardingUnsavedChanges() else { return }
-        clearBatchQueue()
-        let operationID = beginAudioImportOperation()
-
-        // 드래그 앤 드롭 상태 해제
         uiState.isTargeted = false
-
-        provider
-            .loadItem(forTypeIdentifier: UTType.fileURL.identifier,
-                      options: nil) { [weak self] item, error in
-                if let urlData = item as? Data,
-                   let url = URL(dataRepresentation: urlData, relativeTo: nil) {
-                    Task { @MainActor [weak self] in
-                        guard let self, self.activeAudioImportID == operationID else { return }
-                        await self.processSelectedFile(
-                            url,
-                            needsSecurityScopedAccess: true,
-                            operationID: operationID
-                        )
+        guard !isBatchTranscribing, !providers.isEmpty, confirmDiscardingUnsavedChanges() else { return }
+        let operationID = beginAudioImportOperation()
+        pendingDrop = (Array(repeating: nil, count: providers.count), [], providers.count)
+        for (index, provider) in providers.enumerated() {
+            let load = provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) {
+                [weak self] data, _ in
+                let url = data.flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
+                Task { @MainActor [weak self] in
+                    guard let self, self.activeAudioImportID == operationID else { return }
+                    guard let url, url.isFileURL else {
+                        self.cancelAudioImport()
+                        self.showUserMessage(.error, title: "Import Failed",
+                                             detail: MediaImportError.unreadableFile.localizedDescription)
+                        return
                     }
-                } else {
-                    print(
-                        "File drop processing failed: \(error?.localizedDescription ?? "Unknown error")"
-                    )
+                    self.pendingDrop?.urls[index] = url
+                    self.pendingDrop?.remaining -= 1
+                    guard self.pendingDrop?.remaining == 0, let drop = self.pendingDrop else { return }
+                    self.pendingDrop = nil
+                    guard self.makeCurrentProjectSnapshot() == self.audioImportSnapshot else {
+                        self.cancelAudioImport()
+                        self.showUserMessage(.warning, title: "Import Failed",
+                                             detail: "The transcript changed during import. Your current work was kept.")
+                        return
+                    }
+                    self.importSelectedFiles(drop.urls.compactMap { $0 })
                 }
             }
+            pendingDrop?.loads.append(load)
+        }
     }
 
     /// 로컬 및 원격 모델 목록 업데이트

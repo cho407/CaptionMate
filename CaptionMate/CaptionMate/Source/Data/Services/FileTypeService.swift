@@ -23,7 +23,7 @@
 
 import UniformTypeIdentifiers
 
-public enum SubtitleFileType: String, CaseIterable {
+public enum SubtitleFileType: String, CaseIterable, Sendable {
     case srt
     case fcpxml
     case vtt

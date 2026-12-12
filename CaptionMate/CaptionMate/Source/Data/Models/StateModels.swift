@@ -230,6 +230,7 @@ enum SubtitleIssueFilter: String, CaseIterable, Identifiable {
     case errors
     case warnings
     case notes
+    case readingSpeed
     case unassignedSpeakers
     case mixedSpeakers
 
@@ -245,6 +246,8 @@ enum SubtitleIssueFilter: String, CaseIterable, Identifiable {
             return "Warnings"
         case .notes:
             return "Notes"
+        case .readingSpeed:
+            return "Fast reading speed"
         case .unassignedSpeakers:
             return "Unassigned Speakers"
         case .mixedSpeakers:
@@ -262,6 +265,8 @@ enum SubtitleIssueFilter: String, CaseIterable, Identifiable {
             return "Warnings"
         case .notes:
             return "Notes"
+        case .readingSpeed:
+            return "Fast reading speed"
         case .unassignedSpeakers:
             return "Unassigned Speakers"
         case .mixedSpeakers:
@@ -279,6 +284,8 @@ enum SubtitleIssueFilter: String, CaseIterable, Identifiable {
             return issue.severity == .warning
         case .notes:
             return issue.severity == .info
+        case .readingSpeed:
+            return issue.kind == .highReadingSpeed
         case .unassignedSpeakers:
             return issue.kind == .missingSpeaker
         case .mixedSpeakers:

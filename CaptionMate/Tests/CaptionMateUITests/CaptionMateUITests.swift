@@ -310,7 +310,7 @@ final class InteractionTests: XCTestCase {
     }
 
     @MainActor
-    func testBottomControlsShareHorizontalAlignment() throws {
+    func testImportAreaAboveAlignedTranscriptionActions() throws {
         let resetButton = app.element("Reset")
         let importButton = app.element("Import File")
         let settingsButton = app.element("Settings")
@@ -321,18 +321,9 @@ final class InteractionTests: XCTestCase {
         XCTAssertTrue(settingsButton.waitForExistence(timeout: 3.0), "설정 버튼이 표시되어야 합니다")
         XCTAssertTrue(startButton.waitForExistence(timeout: 3.0), "전사 시작 버튼이 표시되어야 합니다")
 
-        XCTAssertEqual(
-            Double(resetButton.frame.minX),
-            Double(importButton.frame.minX),
-            accuracy: 3.0,
-            "초기화와 파일 가져오기 버튼의 왼쪽 기준선이 맞아야 합니다"
-        )
-        XCTAssertEqual(
-            Double(settingsButton.frame.maxX),
-            Double(startButton.frame.maxX),
-            accuracy: 3.0,
-            "설정과 전사 시작 버튼의 오른쪽 기준선이 맞아야 합니다"
-        )
+        XCTAssertLessThan(importButton.frame.maxY, startButton.frame.minY)
+        XCTAssertEqual(resetButton.frame.midY, startButton.frame.midY, accuracy: 3.0)
+        XCTAssertEqual(settingsButton.frame.midY, startButton.frame.midY, accuracy: 3.0)
     }
 
     @MainActor
@@ -559,10 +550,12 @@ final class SpeakerDiarizationUXTests: XCTestCase {
         let speakerEditor = app.element("speakerEditor.container")
         XCTAssertTrue(speakerEditor.waitForExistence(timeout: 5.0), "화자 편집기가 표시되어야 합니다")
 
+        speakerEditor.click()
         let speakerOneNameField = app.element("speakerEditor.nameField.0")
         XCTAssertTrue(speakerOneNameField.waitForExistence(timeout: 3.0))
         speakerOneNameField.click()
         speakerOneNameField.typeText("Host")
+        app.typeKey(.escape, modifierFlags: [])
         let exportButton = app.element("transcription.exportButton")
         XCTAssertTrue(exportButton.waitForExistence(timeout: 3.0))
         exportButton.click()
@@ -570,6 +563,7 @@ final class SpeakerDiarizationUXTests: XCTestCase {
         let reviewSheet = app.element("subtitleReview.sheet")
         XCTAssertTrue(reviewSheet.waitForExistence(timeout: 5.0), "Export 전 review 시트가 열려야 합니다")
         XCTAssertTrue(app.element("subtitleReview.quickFixButton").waitForExistence(timeout: 3.0))
+        XCTAssertTrue(app.element("subtitleReview.previewText").waitForExistence(timeout: 3.0))
         XCTAssertTrue(app.element("subtitleReview.exportAnywayButton").isEnabled)
 
         let formatPicker = app.element("subtitleReview.formatPicker")
@@ -585,6 +579,11 @@ final class SpeakerDiarizationUXTests: XCTestCase {
         app.menuItems["JSON"].click()
         XCTAssertFalse(app.element("subtitleReview.frameRateField").exists)
         XCTAssertFalse(app.element("subtitleReview.presetPicker").exists)
+        let exportReady = XCTNSPredicateExpectation(
+            predicate: NSPredicate { _, _ in self.app.element("subtitleReview.exportAnywayButton").isEnabled },
+            object: nil
+        )
+        XCTAssertEqual(XCTWaiter.wait(for: [exportReady], timeout: 3.0), .completed)
         app.element("subtitleReview.exportAnywayButton").click()
         let savePanelOpened = XCTNSPredicateExpectation(
             predicate: NSPredicate { [app] _, _ in

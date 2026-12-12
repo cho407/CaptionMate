@@ -64,138 +64,98 @@ struct BasicSettingsView: View {
         )
     }
 
-    private var speakerModelAvailabilityMessage: LocalizedStringKey {
-        modelState.isSpeakerDiarizationModelPreparing
-            ? "Speaker model is still preparing."
-            : "Speaker model is not ready."
+    private var supportsLanguageSelection: Bool {
+        viewModel.whisperKit?.modelVariant.isMultilingual ?? false
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            HStack {
-                Picker("", selection: $viewModel.selectedTask) {
-                    ForEach(DecodingTask.allCases, id: \.self) { task in
-                        Text(task == .translate
-                             ? LocalizedStringKey("Translate to English")
-                             : LocalizedStringKey("Transcribe")).tag(task.description)
-                    }
+        VStack(spacing: 16) {
+            Picker("decoding_options", selection: $viewModel.selectedTask) {
+                ForEach(DecodingTask.allCases, id: \.self) { task in
+                    Text(task == .translate
+                         ? LocalizedStringKey("Translate to English")
+                         : LocalizedStringKey("Transcribe")).tag(task.description)
                 }
-                .pickerStyle(.segmented)
-                .onChange(of: viewModel.selectedTask) { _, newValue in
-                    // Translate 작업 선택 시 자동 언어 감지 활성화
-                    if newValue == "translate" {
-                        viewModel.isAutoLanguageEnable = true
-                    }
+            }
+            .labelsHidden()
+            .pickerStyle(.segmented)
+            .onChange(of: viewModel.selectedTask) { _, newValue in
+                if newValue == "translate" {
+                    viewModel.isAutoLanguageEnable = true
                 }
             }
 
-            ViewThatFits(in: .horizontal) {
-                HStack(alignment: .center, spacing: 14) {
-                    Spacer(minLength: 0)
-
-                    languageOptions
-
-                    Divider()
-                        .frame(height: 22)
-
-                    speakerOptions
-
-                    Spacer(minLength: 0)
+            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
+                GridRow {
+                    Toggle("Auto Language", isOn: $viewModel.isAutoLanguageEnable)
+                        .disabled(!supportsLanguageSelection || viewModel.selectedTask == "translate")
+                    languagePicker
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                 }
-                .padding(.top)
 
-                VStack(spacing: 8) {
-                    languageOptions
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                GridRow {
+                    Toggle("Speaker Diarization", isOn: speakerDiarizationSelection)
+                        .disabled(!viewModel.canChangeSpeakerDiarization)
+                        .accessibilityIdentifier("transcription.speakerDiarizationToggle")
                     speakerOptions
-                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .trailing)
                 }
-                .padding(.top)
             }
+            .toggleStyle(.checkbox)
         }
     }
 
-    @ViewBuilder
-    private var languageOptions: some View {
-        HStack {
-            Toggle("Auto Language", isOn: $viewModel.isAutoLanguageEnable)
-                .toggleStyle(.checkbox)
-                .fixedSize(horizontal: true, vertical: false)
-                .disabled(!(viewModel.whisperKit?.modelVariant.isMultilingual ?? false) ||
-                    viewModel.selectedTask == "translate")
-
-            LabeledContent {
-                Picker("", selection: languageSelection) {
-                    if languageSelection.wrappedValue == nil {
-                        Text("Select language")
-                            .tag(nil as String?)
-                    }
-                    ForEach(viewModel.modelManagementState.availableLanguages,
-                            id: \.self) { language in
-                        Text(verbatim: viewModel.transcriptionLanguageTitle(for: language.description))
-                            .tag(Optional(language.description))
-                    }
-                }
-                .accessibilityIdentifier("transcription.sourceLanguagePicker")
-                .accessibilityValue(
-                    languageSelection.wrappedValue.map {
-                        Text(verbatim: viewModel.transcriptionLanguageTitle(for: $0))
-                    } ?? Text("Select language")
-                )
-                .disabled(!(viewModel.whisperKit?.modelVariant.isMultilingual ?? false))
-            } label: {
-                Label("Source Language", systemImage: "globe")
+    private var languagePicker: some View {
+        Picker("Source Language", selection: languageSelection) {
+            if languageSelection.wrappedValue == nil {
+                Text("Select language")
+                    .tag(nil as String?)
             }
-            .disabled(viewModel.isAutoLanguageEnable)
-            .disabled(!(viewModel.whisperKit?.modelVariant.isMultilingual ?? false))
+            ForEach(modelState.availableLanguages, id: \.self) { language in
+                Text(verbatim: viewModel.transcriptionLanguageTitle(for: language))
+                    .tag(Optional(language))
+            }
         }
-        .fixedSize(horizontal: true, vertical: true)
+        .pickerStyle(.menu)
+        .disabled(!supportsLanguageSelection || viewModel.isAutoLanguageEnable)
+        .accessibilityIdentifier("transcription.sourceLanguagePicker")
+        .accessibilityValue(
+            languageSelection.wrappedValue.map {
+                Text(verbatim: viewModel.transcriptionLanguageTitle(for: $0))
+            } ?? Text("Select language")
+        )
     }
 
     @ViewBuilder
     private var speakerOptions: some View {
-        HStack(alignment: .center, spacing: 14) {
-            Toggle(isOn: speakerDiarizationSelection) {
-                Label("Speaker Diarization", systemImage: "person.2.wave.2")
-            }
-            .toggleStyle(.checkbox)
-            .fixedSize(horizontal: true, vertical: false)
-            .disabled(!viewModel.canChangeSpeakerDiarization)
-            .accessibilityIdentifier("transcription.speakerDiarizationToggle")
-
+        if viewModel.isSpeakerDiarizationAvailable {
             if viewModel.enableSpeakerDiarization {
-                HStack(spacing: 8) {
-                    Label("Speaker Count", systemImage: "person.2")
-                    Picker("Speaker Count", selection: $viewModel.speakerDiarizationSpeakerCount) {
-                        ForEach(0 ... 8, id: \.self) { count in
-                            Text(viewModel.speakerCountOptionTitleKey(for: count)).tag(count)
-                        }
+                Picker("Speaker Count", selection: $viewModel.speakerDiarizationSpeakerCount) {
+                    ForEach(0 ... 8, id: \.self) { count in
+                        Text(viewModel.speakerCountOptionTitleKey(for: count)).tag(count)
                     }
-                    .labelsHidden()
-                    .frame(width: 104)
-                    .disabled(!viewModel.isSpeakerDiarizationAvailable || viewModel.isSpeakerDiarizationBusy)
-                    .accessibilityIdentifier("transcription.speakerCountPicker")
                 }
-                .fixedSize(horizontal: true, vertical: false)
+                .pickerStyle(.menu)
+                .disabled(viewModel.isSpeakerDiarizationBusy)
+                .accessibilityIdentifier("transcription.speakerCountPicker")
             }
-
-            if !viewModel.isSpeakerDiarizationAvailable {
-                Label(speakerModelAvailabilityMessage, systemImage: "info.circle")
-                    .font(.caption)
+        } else if modelState.isSpeakerDiarizationModelPreparing {
+            HStack(spacing: 8) {
+                ProgressView()
+                    .controlSize(.small)
+                Text("Speaker model is still preparing.")
+                    .font(.callout)
                     .foregroundStyle(.secondary)
-                    .lineLimit(1)
-                    .truncationMode(.tail)
-                    .help(Text(speakerModelAvailabilityMessage))
-                    .accessibilityLabel(Text(speakerModelAvailabilityMessage))
-                    .frame(maxWidth: 220, alignment: .leading)
-                Button("Download Model") {
-                    viewModel.prepareDefaultSpeakerDiarizationModelIfNeeded()
-                }
-                .disabled(modelState.isSpeakerDiarizationModelPreparing)
             }
-
+        } else if modelState.speakerDiarizationModelNeedsRepair {
+            Button("Repair speaker model") {
+                viewModel.repairDefaultSpeakerDiarizationModel()
+            }
+        } else {
+            Button("Download speaker model") {
+                viewModel.prepareDefaultSpeakerDiarizationModelIfNeeded()
+            }
         }
-        .fixedSize(horizontal: true, vertical: true)
     }
 }
 

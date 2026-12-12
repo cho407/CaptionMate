@@ -211,56 +211,40 @@ struct ModelManagerView: View {
                 total + (viewModel.modelManagementState.modelSizes[model] ?? 0)
             }
 
-            // 상태 정보 표시
-            GroupBox {
+            DisclosureGroup {
                 VStack(spacing: 8) {
-                    HStack {
+                    LabeledContent {
+                        Text(filteredDownloadingModels.count + filteredLocalModels.count + filteredRemoteModels.count,
+                             format: .number)
+                    } label: {
                         Label("total_models", systemImage: "square.stack.3d.up")
-                            .font(.caption)
-                        Spacer()
-                        Text("\(filteredDownloadingModels.count + filteredLocalModels.count + filteredRemoteModels.count)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
                     }
-
-                    Divider()
-
-                    HStack {
+                    LabeledContent {
+                        Text(filteredLocalModels.count, format: .number)
+                    } label: {
                         Label("downloaded", systemImage: "checkmark.circle")
-                            .font(.caption)
-                        Spacer()
-                        Text("\(filteredLocalModels.count)")
-                            .font(.caption.monospacedDigit())
-                            .foregroundStyle(.secondary)
-                    }
-
-                    if viewModel.modelManagementState.availableModels.isEmpty ||
-                        modelState.catalogLoadState.isLoading ||
-                        modelState.isRemoteModelSizeLoading {
-                        Divider()
-                        HStack {
-                            if modelState.isRemoteModelSizeLoading {
-                                Text("Updating download sizes")
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            } else {
-                                Text(LocalizedStringKey(modelState.catalogLoadState.statusText))
-                                    .font(.caption)
-                                    .foregroundStyle(.orange)
-                            }
-                            Spacer()
-                            ProgressView()
-                                .scaleEffect(0.6)
-                        }
                     }
                 }
-                .padding(.vertical, 4)
+                .font(.caption.monospacedDigit())
+                .padding(.vertical, 8)
             } label: {
-                Label("model_info", systemImage: "info.circle")
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
+                HStack(spacing: 8) {
+                    Label("model_info", systemImage: "info.circle")
+                    Spacer()
+                    if modelState.isRemoteModelSizeLoading {
+                        Text("Updating download sizes")
+                    } else if modelState.availableModels.isEmpty || modelState.catalogLoadState.isLoading {
+                        Text(LocalizedStringKey(modelState.catalogLoadState.statusText))
+                    }
+                    if modelState.catalogLoadState.isLoading || modelState.isRemoteModelSizeLoading {
+                        ProgressView()
+                            .controlSize(.small)
+                    }
+                }
+                .font(.subheadline)
+                .foregroundStyle(.secondary)
             }
-            .backgroundStyle(Color(nsColor: .controlBackgroundColor))
+            .accessibilityIdentifier("modelManager.infoDisclosure")
             .padding(.horizontal, 16)
 
             GroupBox {
@@ -355,12 +339,10 @@ struct ModelManagerView: View {
             // 다운로드 총 진행 상황 표시
             if modelState.hasVisibleDownloadActivity, !activeDownloadModels.isEmpty {
                 GroupBox {
-                    VStack(spacing: 10) {
-                        // 상단 정보 행
+                    VStack(spacing: 8) {
                         HStack(spacing: 8) {
                             Image(systemName: "arrow.down.circle.fill")
-                                .foregroundStyle(.blue)
-                                .symbolEffect(.pulse)
+                                .foregroundStyle(.tint)
 
                             VStack(alignment: .leading, spacing: 2) {
                                 Text("downloading_models_count \(activeDownloadModels.count)")
@@ -369,7 +351,6 @@ struct ModelManagerView: View {
                                 HStack(spacing: 4) {
                                     Text(downloadedSize)
                                         .font(.caption2.monospacedDigit())
-                                        .foregroundStyle(.blue)
                                     Text("of")
                                         .font(.caption2)
                                         .foregroundStyle(.secondary)
@@ -386,45 +367,18 @@ struct ModelManagerView: View {
 
                             Spacer()
 
-                            Text(String(format: "%.1f%%", totalDownloadProgress * 100))
+                            Text(totalDownloadProgress, format: .percent.precision(.fractionLength(1)))
                                 .font(.caption.monospacedDigit().weight(.semibold))
-                                .foregroundStyle(.blue)
                         }
 
-                        // 진행 바
-                        ZStack(alignment: .leading) {
-                            // 배경
-                            RoundedRectangle(cornerRadius: 4)
-                                .fill(Color.blue.opacity(0.1))
-                                .frame(height: 8)
-
-                            // 진행 바 (애니메이션)
-                            GeometryReader { geometry in
-                                RoundedRectangle(cornerRadius: 4)
-                                    .fill(
-                                        LinearGradient(
-                                            colors: [.blue, .cyan],
-                                            startPoint: .leading,
-                                            endPoint: .trailing
-                                        )
-                                    )
-                                    .frame(
-                                        width: geometry.size.width * totalDownloadProgress,
-                                        height: 8
-                                    )
-                                    .animation(
-                                        .easeInOut(duration: 0.3),
-                                        value: totalDownloadProgress
-                                    )
-                            }
-                            .frame(height: 8)
-                        }
+                        ProgressView(value: totalDownloadProgress)
+                            .progressViewStyle(.linear)
                     }
-                    .padding(.vertical, 6)
+                    .padding(.vertical, 8)
                 } label: {
                     Label("downloading_status", systemImage: "chart.bar.fill")
                         .font(.subheadline)
-                        .foregroundStyle(.blue)
+                        .foregroundStyle(.secondary)
                 }
                 .backgroundStyle(Color(nsColor: .controlBackgroundColor))
                 .padding(.horizontal, 16)

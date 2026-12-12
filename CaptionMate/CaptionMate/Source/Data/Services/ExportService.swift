@@ -39,7 +39,8 @@ struct ExportService {
     static func exportTranscriptionResult(result: TranscriptionResult,
                                           defaultFileName: String = "Subtitle",
                                           frameRate: Double = 30.0,
-                                          fileType: SubtitleFileType) async -> ExportOutcome {
+                                          fileType: SubtitleFileType,
+                                          revealInFinder: Bool = false) async -> ExportOutcome {
         let allowedContentTypes = [fileType.utType]
         let (saveURL, _) = await NSSavePanel.showSavePanel(
             allowedFileTypes: allowedContentTypes,
@@ -49,6 +50,24 @@ struct ExportService {
             return .cancelled
         }
 
+        let outcome = write(result, to: saveURL, fileType: fileType, frameRate: frameRate)
+        if revealInFinder, case let .success(path) = outcome {
+            let url = outputURL(for: path)
+            await MainActor.run {
+                NSWorkspace.shared.activateFileViewerSelecting([url])
+            }
+        }
+        return outcome
+    }
+
+    static func outputURL(for path: String) -> URL {
+        if let url = URL(string: path), url.isFileURL { return url }
+        return URL(fileURLWithPath: path)
+    }
+
+    static func write(
+        _ result: TranscriptionResult, to saveURL: URL, fileType: SubtitleFileType, frameRate: Double
+    ) -> ExportOutcome {
         // 저장 경로에서 outputDir와 파일 이름을 분리
         let outputDir = saveURL.deletingLastPathComponent().path
         let baseFileName = saveURL.deletingPathExtension().lastPathComponent

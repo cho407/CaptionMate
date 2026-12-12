@@ -31,40 +31,29 @@ struct ContentView: View {
 
     var body: some View {
         NavigationSplitView(columnVisibility: $viewModel.uiState.columnVisibility) {
-            VStack(alignment: .leading) {
-                ModelSelectorView(viewModel: viewModel)
-                    .padding(.vertical)
-                ComputeUnitsView(viewModel: viewModel)
-                    .disabled(!viewModel.canChangeModel)
-                    .padding(.bottom)
-
+            VStack(alignment: .leading, spacing: 16) {
                 ProjectLibraryView(viewModel: viewModel)
-                    .padding(.bottom)
-
-                Spacer()
-
-                // 앱 및 디바이스 정보
-                VStack(alignment: .leading, spacing: 4) {
-                    let version = Bundle.main
-                        .infoDictionary?["CFBundleShortVersionString"] as? String ?? "Unknown"
-                    let build = Bundle.main
-                        .infoDictionary?["CFBundleVersion"] as? String ?? "Unknown"
-                    Text("App Version: \(version) (\(build))")
-                }
-                .font(.caption.monospaced())
-                .foregroundColor(.secondary)
-                .padding(.vertical)
+                    .disabled(viewModel.isBatchTranscribing || viewModel.isTranscriptionBusy ||
+                        viewModel.isSpeakerDiarizationBusy || viewModel.isExporting)
+                Divider()
+                ModelSelectorView(viewModel: viewModel)
+                    .disabled(viewModel.isBatchTranscribing)
             }
+            .padding(16)
             .navigationTitle("CaptionMate")
-            .navigationSplitViewColumnWidth(min: 300, ideal: 350)
-            .padding(.horizontal)
-            Spacer()
+            .navigationSplitViewColumnWidth(min: 256, ideal: 296, max: 360)
         } detail: {
             NavigationStack {
                 AudioControlView(contentViewModel: viewModel)
             }
             .navigationBarBackButtonHidden(true)
         }
+        .fileImporter(
+            isPresented: $viewModel.uiState.isFilePickerPresented,
+            allowedContentTypes: [.audio, .movie],
+            allowsMultipleSelection: true,
+            onCompletion: viewModel.handleFilePicker
+        )
         .sheet(isPresented: $viewModel.uiState.isModelmanagerViewPresented) {
             ModelManagerView(viewModel: viewModel)
                 .frame(minWidth: 600, minHeight: 500)
@@ -128,7 +117,7 @@ private struct ProjectLibraryView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 10) {
+        VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 8) {
                 Label("Projects", systemImage: "folder")
                     .font(.headline)
@@ -155,18 +144,28 @@ private struct ProjectLibraryView: View {
                 .accessibilityIdentifier("projectLibrary.saveButton")
             }
 
+            Button {
+                guard !viewModel.isBatchTranscribing, viewModel.confirmDiscardingUnsavedChanges() else { return }
+                viewModel.clearBatchQueue()
+                viewModel.resetState()
+            } label: {
+                Label("New Project", systemImage: "plus")
+                    .frame(maxWidth: .infinity)
+            }
+            .buttonStyle(.bordered)
+            .disabled(viewModel.projectLibraryState.isSaving)
+            .accessibilityIdentifier("projectLibrary.newButton")
+
             if let activeName = viewModel.projectLibraryState.activeProjectDisplayName {
-                HStack(spacing: 6) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
+                HStack(spacing: 8) {
                     Text(activeName)
                         .lineLimit(1)
-                    Spacer()
+                        .truncationMode(.middle)
+                    Spacer(minLength: 0)
                     if viewModel.hasUnsavedProjectChanges {
                         Label("Unsaved changes", systemImage: "pencil")
-                            .font(.caption2)
-                            .foregroundStyle(.orange)
-                            .labelStyle(.titleAndIcon)
+                            .foregroundStyle(.secondary)
+                            .layoutPriority(1)
                     } else if let lastSavedAt = viewModel.projectLibraryState.lastSavedAt {
                         Text(lastSavedAt, style: .time)
                             .font(.caption.monospacedDigit())
@@ -184,12 +183,12 @@ private struct ProjectLibraryView: View {
                 Text("No saved projects")
                     .font(.caption)
                     .foregroundStyle(.secondary)
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .padding(.vertical, 6)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+                    .padding(.top, 8)
                     .accessibilityIdentifier("projectLibrary.emptyState")
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 6) {
+                    LazyVStack(alignment: .leading, spacing: 4) {
                         ForEach(viewModel.projectLibraryState.summaries) { summary in
                             ProjectLibraryRow(
                                 summary: summary,
@@ -219,17 +218,12 @@ private struct ProjectLibraryView: View {
                         }
                     }
                 }
-                .frame(maxHeight: 180)
             }
         }
         .buttonStyle(.borderless)
-        .controlSize(.small)
-        .padding(10)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.55))
-        .clipShape(RoundedRectangle(cornerRadius: 8))
         .fileImporter(
             isPresented: $isAudioRelinkImporterPresented,
-            allowedContentTypes: [.audio],
+            allowedContentTypes: [.audio, .movie],
             allowsMultipleSelection: false
         ) { result in
             guard let project = pendingAudioRelink else { return }
@@ -365,37 +359,36 @@ private struct ProjectLibraryRow: View {
                         .padding(.top, 1)
                     VStack(alignment: .leading, spacing: 4) {
                         Text(summary.displayName)
-                            .font(.caption.weight(.semibold))
+                            .font(.body.weight(.medium))
                             .lineLimit(2)
                             .multilineTextAlignment(.leading)
                             .fixedSize(horizontal: false, vertical: true)
 
-                        HStack(spacing: 10) {
+                        HStack(spacing: 8) {
                             Label {
-                                HStack(spacing: 2) {
-                                    Text(summary.segmentCount, format: .number)
-                                    Text("Segments")
-                                }
+                                Text(summary.segmentCount, format: .number)
                             } icon: {
                                 Image(systemName: "text.alignleft")
                             }
                             .help("Segments")
                             .accessibilityLabel(Text("Segments"))
+                            .accessibilityValue(Text(summary.segmentCount, format: .number))
 
                             if summary.speakerCount > 0 {
                                 Label {
-                                    HStack(spacing: 2) {
-                                        Text(summary.speakerCount, format: .number)
-                                        Text("Speakers")
-                                    }
+                                    Text(summary.speakerCount, format: .number)
                                 } icon: {
                                     Image(systemName: "person.2")
                                 }
                                 .help("Speakers")
                                 .accessibilityLabel(Text("Speakers"))
+                                .accessibilityValue(Text(summary.speakerCount, format: .number))
                             }
+                            Spacer(minLength: 0)
+                            Text(summary.updatedAt, format: .dateTime.month(.abbreviated).day())
+                                .help(Text(summary.updatedAt, format: .dateTime))
                         }
-                        .font(.caption2)
+                        .font(.caption.monospacedDigit())
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
 
@@ -414,8 +407,7 @@ private struct ProjectLibraryRow: View {
                                     .frame(width: 12)
                                 if isMissingAudio {
                                     Text("Audio Missing")
-                                } else {
-                                    Text("Audio")
+                                        .layoutPriority(1)
                                 }
                                 Text(verbatim: sourceAudioFileName)
                                     .lineLimit(1)
@@ -427,17 +419,11 @@ private struct ProjectLibraryRow: View {
                         }
                     }
                     .frame(maxWidth: .infinity, alignment: .leading)
-
-                    Spacer()
-                    Text(summary.updatedAt, format: .dateTime.month(.abbreviated).day().hour().minute())
-                        .font(.caption2)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                        .lineLimit(1)
                 }
                 .contentShape(Rectangle())
             }
             .buttonStyle(.plain)
+            .accessibilityAddTraits(isActive ? .isSelected : [])
             .accessibilityIdentifier("projectLibrary.open.\(summary.id)")
 
             Menu {
@@ -461,13 +447,13 @@ private struct ProjectLibraryRow: View {
                 Image(systemName: "ellipsis.circle")
                     .foregroundStyle(.secondary)
             }
-            .frame(width: 28, height: 28)
+            .menuIndicator(.hidden)
+            .frame(width: 24, height: 24)
             .help("More Project Actions")
             .accessibilityLabel(Text("More Project Actions"))
             .accessibilityIdentifier("projectLibrary.actions.\(summary.id)")
         }
-        .padding(.horizontal, 10)
-        .padding(.vertical, 8)
+        .padding(8)
         .background(
             RoundedRectangle(cornerRadius: 6)
                 .fill(isActive ? Color.accentColor.opacity(0.10) : Color.clear)
@@ -525,7 +511,7 @@ private struct FirstRunGuideView: View {
                 )
                 FirstRunChecklistRow(
                     symbol: "waveform",
-                    title: "Audio",
+                    title: "Audio or Video",
                     detail: Text("Import one file or a batch queue.")
                 )
                 FirstRunChecklistRow(
@@ -659,5 +645,5 @@ private struct StatusBannerView: View {
 
 #Preview {
     ContentView(viewModel: ContentViewModel())
-        .frame(width: 800, height: 500)
+        .frame(width: 1000, height: 700)
 }

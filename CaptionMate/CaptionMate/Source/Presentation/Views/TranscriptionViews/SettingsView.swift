@@ -47,6 +47,7 @@ struct SettingsView: View {
     @ObservedObject var viewModel: ContentViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var showExpertOptions = false
+    @State private var showDictionary = false
 
     private var tokenLimit: Int {
         min(viewModel.whisperKit?.textDecoder.kvCacheMaxSequenceLength ?? Constants.maxTokenContext,
@@ -135,6 +136,10 @@ struct SettingsView: View {
                             } label: {
                                 Label("performance", systemImage: "speedometer")
                             }
+
+                            ComputeUnitsView(viewModel: viewModel)
+                                .disabled(!viewModel.canChangeModel)
+                                .accessibilityIdentifier("settings.computeUnits")
                         }
                         .padding(.top, 12)
                     } label: {
@@ -142,8 +147,24 @@ struct SettingsView: View {
                             .buttonStyle(.plain)
                             .accessibilityIdentifier("settings.advancedDisclosure")
                     }
+
+                    Button {
+                        showDictionary = true
+                    } label: {
+                        Label("Correction Dictionary", systemImage: "character.book.closed")
+                    }
+                    .sheet(isPresented: $showDictionary) {
+                        CaptionDictionaryView(viewModel: viewModel, manageOnly: true)
+                    }
+
+                    if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
+                       let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String {
+                        Text("App Version: \(version) (\(build))")
+                            .font(.caption.monospacedDigit())
+                            .foregroundStyle(.secondary)
+                    }
                 }
-                .disabled(viewModel.isTranscriptionBusy)
+                .disabled(viewModel.isTranscriptionBusy || viewModel.isBatchTranscribing)
                 .padding(16)
             }
         }

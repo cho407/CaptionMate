@@ -168,7 +168,14 @@ ASR or diarization accuracy test; use real cached models for runtime smoke check
 - Export must not collapse co-starting captions to zero duration. Preserve their
   positive spans and keep overlap review warnings. FCPXML sequences must cover
   the furthest retained cue end, not just the final start-sorted cue.
-- Playback uses the original imported audio. Verify seek-before-play, segment
+- Open audio, a movie with sound, and a silent movie. A failed import or relink
+  must preserve existing work. Reopening a saved movie must use the original
+  reference and must not mark an unchanged transcript dirty.
+- For a batch, verify that each completed file becomes a separate saved project.
+  A failed save must leave its transcript available and must not start the next file.
+- Finish Editing returns to reading without saving. Restore an interrupted draft
+  as a copy, then save it and verify the original and other drafts remain intact.
+- Playback uses the imported audio track. Verify seek-before-play, segment
   end boundaries, pause/resume, and playback rate. Exercise split/delete/merge
   Undo and Redo through the window's native undo manager, including Command-Z.
 - Cancellation requests do not release a task's slot until its worker exits.
@@ -255,7 +262,7 @@ See `.github/workflows/Caption-Mate.yml` for details.
 
 ## Runtime and Release Verification
 
-- Verify completion → editing → apply through the UI, including reading the
+- Verify completion → editing → Finish Editing through the UI, including reading the
   completed transcript. Native text already exposes its content to accessibility;
   redundant label overrides must not create a recursive accessibility tree.
 - Keep Compute Units captions single-line with full-label tooltips. Localized

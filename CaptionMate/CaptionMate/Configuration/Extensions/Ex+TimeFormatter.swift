@@ -19,15 +19,11 @@ import Foundation
 // MARK: - TimeInterval Extensions
 
 extension TimeInterval {
-    /// 시간을 "00:00:00.00" 형식(시:분:초.밀리초)으로 변환합니다.
+    /// Round once before splitting fields so fractional cue times carry across minutes.
     func toHMSFormat() -> String {
-        let totalSeconds = abs(self)
-        let hours = Int(totalSeconds / 3600)
-        let minutes = Int((totalSeconds.truncatingRemainder(dividingBy: 3600)) / 60)
-        let seconds = Int(totalSeconds.truncatingRemainder(dividingBy: 60))
-        let milliseconds = Int((totalSeconds.truncatingRemainder(dividingBy: 1)) * 100)
-
-        return String(format: "%02d:%02d:%02d.%02d", hours, minutes, seconds, milliseconds)
+        let ticks = Int((abs(self) * 100).rounded())
+        return String(format: "%02d:%02d:%02d.%02d", ticks / 360_000, ticks / 6000 % 60,
+                      ticks / 100 % 60, ticks % 100)
     }
 
     /// 시간을 SRT 자막 형식("00:00:00,000")의 타임스탬프로 변환합니다.

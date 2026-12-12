@@ -4449,6 +4449,8 @@ struct TimeFormatterTests {
         // 1.5초
         let result1 = TimeInterval(1.5).toHMSFormat()
         #expect(result1 == "00:00:01.50")
+        #expect(TimeInterval(Float(2.8)).toHMSFormat() == "00:00:02.80")
+        #expect(TimeInterval(59.999).toHMSFormat() == "00:01:00.00")
 
         // 1분 30초
         let result2 = TimeInterval(90.0).toHMSFormat()

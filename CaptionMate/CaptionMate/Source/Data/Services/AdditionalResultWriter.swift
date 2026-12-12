@@ -86,7 +86,7 @@ private func readableTranscriptLines(for result: TranscriptionResult) -> [String
     }
 
     for segment in segments {
-        lines.append(transcriptTimeRange(for: segment))
+        lines.append(transcriptTimeRange(start: segment.start, end: segment.end))
         lines.append(segment.text.trimmingCharacters(in: .whitespacesAndNewlines))
         lines.append("")
     }
@@ -94,10 +94,8 @@ private func readableTranscriptLines(for result: TranscriptionResult) -> [String
     return lines
 }
 
-private func transcriptTimeRange(for segment: TranscriptionSegment) -> String {
-    let start = TimeInterval(segment.start).toHMSFormat()
-    let end = TimeInterval(segment.end).toHMSFormat()
-    return "[\(start) - \(end)]"
+func transcriptTimeRange(start: Float, end: Float) -> String {
+    "[\(TimeInterval(start).toHMSFormat()) - \(TimeInterval(end).toHMSFormat())]"
 }
 
 private func escapedHTML(_ text: String) -> String {
@@ -237,29 +235,33 @@ open class WriteFCPXML: ResultWriting {
         self.frameRate = frameRate
     }
 
-    /// 초를 FCPXML 타임코드 형식으로 변환
-    private func convertToFCPXMLTime(seconds: Float) -> String {
+    static func accepts(frameRate: Double) -> Bool {
+        frameRate.isFinite && (1 ... 240).contains(frameRate)
+    }
+
+    private var frameDuration: (numerator: Int, denominator: Int) {
+        if abs(frameRate - 29.97) < 0.01 { return (1001, 30000) }
+        if abs(frameRate - 23.976) < 0.01 { return (1001, 24000) }
+        if abs(frameRate - 59.94) < 0.01 { return (1001, 60000) }
+        return (1000, Int((frameRate * 1000).rounded()))
+    }
+
+    private func convertToFCPXMLTime(seconds: Float, minimumFrames: Int = 0) -> String {
         let secondsDouble = max(0, Double(seconds))
-        if secondsDouble == Double(Int(secondsDouble)) {
+        if secondsDouble.rounded(.down) == secondsDouble, secondsDouble > 0 {
             return "\(Int(secondsDouble))s"
         }
+        let frame = frameDuration
+        let frames = max(minimumFrames, Int(floor(
+            secondsDouble * Double(frame.denominator) / Double(frame.numerator)
+        )))
+        return reducedSecondsString(numerator: frames * frame.numerator, denominator: frame.denominator)
+    }
 
-        if abs(frameRate - 29.97) < 0.01 {
-            let frameDurationNumerator = 1001
-            let frameDurationDenominator = 30000
-            let frames = Int(floor(
-                secondsDouble * Double(frameDurationDenominator) /
-                    Double(frameDurationNumerator)
-            ))
-            return reducedSecondsString(
-                numerator: frames * frameDurationNumerator,
-                denominator: frameDurationDenominator
-            )
-        }
-
-        let denominator = Int(frameRate)
-        let frames = Int(floor(secondsDouble * Double(denominator)))
-        return reducedSecondsString(numerator: frames, denominator: denominator)
+    /// A positive subtitle shorter than one frame must still produce a visible title.
+    func titleTiming(start: Float, end: Float) -> (offset: String, duration: String) {
+        (convertToFCPXMLTime(seconds: start),
+         convertToFCPXMLTime(seconds: end - start, minimumFrames: 1))
     }
 
     private func reducedSecondsString(numerator: Int, denominator: Int) -> String {
@@ -295,9 +297,7 @@ open class WriteFCPXML: ResultWriting {
     }
 
     private func validatedFrameRate() throws {
-        guard frameRate.isFinite,
-              frameRate >= 1,
-              frameRate <= 240 else {
+        guard Self.accepts(frameRate: frameRate) else {
             throw AdditionalResultWriterError.invalidFrameRate(frameRate)
         }
     }
@@ -315,25 +315,18 @@ open class WriteFCPXML: ResultWriting {
         }
 
         // 프레임 레이트에 따른 frameDuration 계산
-        let frameDurationString: String
-        if abs(frameRate - 29.97) < 0.01 {
-            frameDurationString = "1001/30000s"
-        } else if abs(frameRate - 24) < 0.01 {
-            frameDurationString = "1/24s"
-        } else if abs(frameRate - 25) < 0.01 {
-            frameDurationString = "1/25s"
-        } else if abs(frameRate - 30) < 0.01 {
-            frameDurationString = "1/30s"
-        } else if abs(frameRate - 60) < 0.01 {
-            frameDurationString = "1/60s"
-        } else {
-            frameDurationString = "1/\(Int(frameRate))s"
-        }
+        let frameDurationString = reducedSecondsString(
+            numerator: frameDuration.numerator, denominator: frameDuration.denominator
+        )
 
         // 비디오 포맷 이름 결정
         let formatName: String
         if abs(frameRate - 29.97) < 0.01 {
             formatName = "FFVideoFormat1080p2997"
+        } else if abs(frameRate - 23.976) < 0.01 {
+            formatName = "FFVideoFormat1080p2398"
+        } else if abs(frameRate - 59.94) < 0.01 {
+            formatName = "FFVideoFormat1080p5994"
         } else if abs(frameRate - 24) < 0.01 {
             formatName = "FFVideoFormat1080p24"
         } else if abs(frameRate - 25) < 0.01 {
@@ -347,12 +340,17 @@ open class WriteFCPXML: ResultWriting {
         }
 
         // 유효한 세그먼트만 필터링 (앞뒤 공백 제거) 및 시작 시간 기준으로 정렬
-        let validSegments = result.segments
-            .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        let validSegments = result.segments.filter {
+            $0.start >= 0 && $0.end > $0.start && $0.end <= Float(Int32.max) &&
+                !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        }
         let sortedSegments = validSegments.sorted { $0.start < $1.start }
 
         // Include the furthest retained end, not just the last start-sorted cue.
-        let latestSegmentEnd = sortedSegments.lazy.map(\.end).max() ?? 60.0
+        let latestSegmentEnd: Float = sortedSegments.lazy.map { segment in
+            let wordEnd = segment.words?.lazy.map(\.end).filter { $0 <= Float(Int32.max) }.max()
+            return max(segment.end, wordEnd ?? segment.end)
+        }.max() ?? 60.0
         let timelineDuration = convertToFCPXMLTime(seconds: latestSegmentEnd + 5.0)
 
         // 프로젝트 시작 시간은 0초로 고정
@@ -382,9 +380,8 @@ open class WriteFCPXML: ResultWriting {
         var counter = 1
 
         // 만약 첫 번째 세그먼트의 시작이 0초가 아니라면, gap clip을 삽입 (빈 텍스트 대신 <gap> 요소 사용)
-        if let firstSegment = sortedSegments.first, firstSegment.start > 0 {
-            let gapDuration = firstSegment.start - 0
-            let gapDurationStr = convertToFCPXMLTime(seconds: gapDuration)
+        let gapDurationStr = convertToFCPXMLTime(seconds: sortedSegments.first?.start ?? 0)
+        if gapDurationStr != "0s" {
             let gapOffset = "0s" // 시작은 0초
             xmlContent += """
 
@@ -394,62 +391,11 @@ open class WriteFCPXML: ResultWriting {
             """
         }
 
-        // 각 세그먼트를 순회하며 타이틀 또는 단어 단위 타이틀 생성
-        for segment in sortedSegments {
-            let segmentDuration = segment.end - segment.start
-            if segmentDuration < 0.1 {
-                continue
-            }
-
-            let startOffset = convertToFCPXMLTime(seconds: segment.start)
-            let duration = convertToFCPXMLTime(seconds: segmentDuration)
-
-            // 단어 단위 분기
-            if let wordTimings = segment.words,
-               !wordTimings.isEmpty {
-                let validWords = wordTimings
-                    .filter { !$0.word.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
-                if validWords.isEmpty { continue }
-                let sortedWords = validWords.sorted { $0.start < $1.start }
-                for wordTiming in sortedWords {
-                    let wordDuration = wordTiming.end - wordTiming.start
-                    if wordDuration < 0.01 { continue }
-
-                    let wordStart = wordTiming.start
-
-                    let wordStartOffset = convertToFCPXMLTime(seconds: wordStart)
-                    let wordDurationStr = convertToFCPXMLTime(seconds: wordTiming.end - wordTiming
-                        .start)
-                    let wordTextStyleId = "ts\(counter)"
-                    let wordText = escapedXML(wordTiming.word)
-
-                    xmlContent += """
-
-                                    <title name="Title\(counter)" offset="\(
-                                        wordStartOffset
-                                    )" ref="r2" duration="\(wordDurationStr)" start="\(wordStartOffset)">
-                                        <param name="Position" key="9999/10199/10201/1/100/101" value="0 -418.279"/>
-                                        <param name="Alignment" key="9999/10199/10201/2/354/1002961760/401" value="1 (Center)"/>
-                                        <param name="Alignment" key="9999/10199/10201/2/373" value="0 (Left) 2 (Bottom)"/>
-                                        <param name="Out Sequencing" key="9999/10199/10201/4/10233/201/202" value="0 (To)"/>
-                                        <param name="Wrap Mode" key="9999/10199/10201/5/10203/21/25/5" value="1 (Repeat)"/>
-                                        <param name="Color" key="9999/10199/10201/5/10203/30/32" value="0 0 0"/>
-                                        <param name="Wrap Mode" key="9999/10199/10201/5/10203/30/34/5" value="1 (Repeat)"/>
-                                        <param name="Width" key="9999/10199/10201/5/10203/30/36" value="3"/>
-                                        <text>
-                                            <text-style ref="\(wordTextStyleId)">\(wordText)</text-style>
-                                        </text>
-                                        <text-style-def id="\(wordTextStyleId)">
-                                            <text-style font="Arial" fontSize="50" fontFace="Regular" fontColor="0.999996 1 1 1" shadowColor="0 0 0 0.75" shadowOffset="5 315" alignment="center"/>
-                                        </text-style-def>
-                                    </title>
-                    """
-                    counter += 1
-                }
-            } else {
-                let textStyleId = "ts\(counter)"
-                let segmentText = escapedXML(segment.text)
-                xmlContent += """
+        func appendTitle(start: Float, end: Float, text: String) {
+            let (startOffset, duration) = titleTiming(start: start, end: end)
+            let textStyleId = "ts\(counter)"
+            let segmentText = escapedXML(text)
+            xmlContent += """
 
                                 <title name="Title\(counter)" offset="\(
                                     startOffset
@@ -470,7 +416,18 @@ open class WriteFCPXML: ResultWriting {
                                     </text-style-def>
                                 </title>
                 """
-                counter += 1
+            counter += 1
+        }
+
+        for segment in sortedSegments {
+            if let words = segment.words, !words.isEmpty {
+                for word in words.sorted(by: { $0.start < $1.start })
+                    where word.start >= 0 && word.end > word.start && word.end <= Float(Int32.max) &&
+                    !word.word.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    appendTitle(start: word.start, end: word.end, text: word.word)
+                }
+            } else {
+                appendTitle(start: segment.start, end: segment.end, text: segment.text)
             }
         }
 

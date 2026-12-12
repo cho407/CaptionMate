@@ -22,18 +22,39 @@
 //
 
 import SwiftUI
+import WhisperKit
 
 struct TranscriptionView: View {
     @ObservedObject var viewModel: ContentViewModel
-    @Environment(\.colorScheme) private var colorScheme
     @Environment(\.undoManager) private var undoManager
+    @State private var timeline = CaptionTimeline([])
+    @State private var playhead: Int?
+    @State private var follow = true
+    @State private var showSpeakers = false
+    @FocusState private var searchFocused: Bool
+
+    private var segments: [TranscriptionSegment] { viewModel.transcriptionState.confirmedSegments }
+
+    private var exportPresented: Binding<Bool> {
+        Binding(
+            get: { viewModel.uiState.showSubtitleReview && viewModel.uiState.subtitleReviewIsForExport },
+            set: { if !$0 && viewModel.uiState.subtitleReviewIsForExport { viewModel.uiState.showSubtitleReview = false } }
+        )
+    }
+
+    private func updatePlayhead(_ time: TimeInterval) {
+        let index = viewModel.canPlayImportedAudio ? timeline.index(at: time) : nil
+        if playhead != index { playhead = index }
+    }
 
     var body: some View {
         VStack(spacing: 0) {
-            TranscriptionModeHeader(viewModel: viewModel)
-            if !viewModel.audioState.isTranscribing,
-               !viewModel.transcriptionState.confirmedSegments.isEmpty {
-                TranscriptionPlaybackBar(viewModel: viewModel)
+            TranscriptionModeHeader(viewModel: viewModel, currentIndex: playhead) {
+                if !viewModel.uiState.isSubtitleEditing { viewModel.beginSubtitleEditing() }
+                Task { @MainActor in
+                    await Task.yield()
+                    searchFocused = true
+                }
             }
             if !viewModel.audioState.isTranscribing {
                 if viewModel.transcriptionState.speakerDiarization.isRunning ||
@@ -49,129 +70,44 @@ struct TranscriptionView: View {
                 }
             }
 
-            if viewModel.uiState.isSubtitleEditing {
-                ScrollViewReader { proxy in
-                    ScrollView {
-                        LazyVStack(alignment: .leading) {
-                            if !viewModel.transcriptionState.confirmedSegments.isEmpty {
-                                SubtitleSearchReplaceBar(viewModel: viewModel)
-                                    .padding(.bottom, 8)
-                            }
-
-
-                            if viewModel.enableSpeakerDiarization || viewModel.hasSpeakerReviewContext,
-                               !viewModel.transcriptionState.confirmedSegments.isEmpty {
-                                SpeakerNameEditorView(viewModel: viewModel)
-                                    .padding(.bottom, 8)
-                            }
-
-                            ForEach(viewModel.transcriptionState.confirmedSegments.indices, id: \.self) { index in
-                                let segment = viewModel.transcriptionState.confirmedSegments[index]
-                                let issues = viewModel.qualityIssues(forSegmentAt: index)
-                                let timestampText = viewModel
-                                    .enableTimestamps ?
-                                    TimeInterval(segment.start)
-                                    .formatTimeRange(to: TimeInterval(segment.end)) :
-                                    ""
-                                VStack(alignment: .leading, spacing: 6) {
-                                    HStack(spacing: 8) {
-                                        Button {
-                                            viewModel.playTranscriptionSegment(at: index)
-                                        } label: {
-                                            Label("Replay Segment", systemImage: "play.circle")
-                                                .labelStyle(.iconOnly)
-                                        }
-                                        .buttonStyle(.borderless)
-                                        .disabled(!viewModel.canPlayImportedAudio)
-                                        .help("Replay Segment")
-                                        .accessibilityIdentifier("transcription.replaySegment.\(index)")
-                                        if !timestampText.isEmpty {
-                                            Text(timestampText)
-                                                .font(.caption.monospacedDigit())
-                                                .foregroundStyle(.secondary)
-                                        }
-
-                                        if viewModel.enableSpeakerDiarization ||
-                                            viewModel.speakerAssignment(forSegmentAt: index) != nil {
-                                            SpeakerAssignmentMenu(viewModel: viewModel, index: index)
-                                        }
-
-                                        ForEach(issues.prefix(3)) { issue in
-                                            SubtitleIssueBadge(issue: issue)
-                                        }
-
-                                        Spacer()
-                                        SubtitleSegmentToolButtons(viewModel: viewModel, index: index)
-                                    }
-
-                                    if viewModel.enableTimestamps {
-                                        SubtitleTimingFieldsView(viewModel: viewModel, index: index)
-                                    }
-
-                                    TextEditor(
-                                        text: Binding(
-                                            get: {
-                                                guard viewModel.transcriptionState.confirmedSegments
-                                                    .indices.contains(index) else {
-                                                    return ""
-                                                }
-                                                return viewModel.transcriptionState
-                                                    .confirmedSegments[index].text
-                                            },
-                                            set: { newText in
-                                                viewModel.updateTranscriptionSegmentText(
-                                                    at: index,
-                                                    text: newText
-                                                )
-                                            }
-                                        )
-                                    )
-                                    .font(.body)
-                                    .scrollContentBackground(.hidden)
-                                    .frame(minHeight: 52)
-                                    .accessibilityIdentifier("transcription.segmentText.\(index)")
-                                    .padding(6)
-                                    .background(Color(nsColor: .textBackgroundColor).opacity(0.55))
-                                    .clipShape(RoundedRectangle(cornerRadius: 6))
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 6)
-                                            .stroke(
-                                                issuesBorderColor(for: issues),
-                                                lineWidth: issues.isEmpty ? 0 : 1
-                                            )
-                                    )
-                                }
-                                .id(index)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.vertical, 4)
-                            }
-                            if viewModel.enableDecoderPreview {
-                                Text("\(viewModel.transcriptionState.currentText)")
-                                    .font(.caption)
-                                    .foregroundColor(.secondary)
-                                    .multilineTextAlignment(.leading)
-                                    .frame(maxWidth: .infinity, alignment: .leading)
-                            }
+            if viewModel.uiState.isSubtitleEditing && !segments.isEmpty {
+                HStack(spacing: 8) {
+                    SubtitleSearchReplaceBar(viewModel: viewModel, searchFocused: $searchFocused)
+                    if viewModel.enableSpeakerDiarization || viewModel.hasSpeakerReviewContext {
+                        Button { showSpeakers.toggle() } label: {
+                            Label("Speakers", systemImage: "person.2")
+                                .labelStyle(.iconOnly)
                         }
-                        .padding()
-                    }
-                    .accessibilityIdentifier("transcription.editorView")
-                    .onChange(
-                        of: viewModel.uiState.focusedSubtitleSegmentIndex,
-                        initial: true
-                    ) { _, index in
-                        guard let index else { return }
-                        withAnimation {
-                            proxy.scrollTo(index, anchor: .center)
+                        .help("Speakers")
+                        .accessibilityIdentifier("speakerEditor.container")
+                        .popover(isPresented: $showSpeakers) {
+                            ScrollView { SpeakerNameEditorView(viewModel: viewModel) }
+                                .frame(width: 500, height: 280)
                         }
                     }
                 }
-                .background(Color.transcriptionBackground(for: colorScheme))
-                .frame(maxWidth: .infinity)
-                .defaultScrollAnchor(.top)
-                .textSelection(.enabled)
-            } else {
-                TranscriptionCompletedView(viewModel: viewModel)
+                .padding(.horizontal, 16)
+                .padding(.bottom, 4)
+            }
+
+            GeometryReader { geometry in
+                let wide = geometry.size.width >= 760
+                let layout = wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+                layout {
+                    if viewModel.uiState.isSubtitleEditing {
+                        SubtitleEditor(viewModel: viewModel, playhead: playhead, follow: $follow)
+                    } else {
+                        TranscriptionCompletedView(viewModel: viewModel, currentIndex: playhead, followsPlayback: follow)
+                    }
+                    if viewModel.uiState.showSubtitleReview && !viewModel.uiState.subtitleReviewIsForExport {
+                        Divider()
+                        SubtitleReviewPanel(viewModel: viewModel, forExport: false)
+                            .frame(width: wide ? 272 : nil, height: wide ? nil : min(196, geometry.size.height * 0.5))
+                    }
+                }
+            }
+            if !viewModel.audioState.isTranscribing && !segments.isEmpty {
+                TranscriptionPlaybackBar(viewModel: viewModel, currentIndex: playhead, follow: $follow)
             }
 
             if let whisperKit = viewModel.whisperKit,
@@ -198,9 +134,19 @@ struct TranscriptionView: View {
         .accessibilityIdentifier("transcription.view")
         .onAppear { viewModel.subtitleUndoManager = undoManager }
         .onChange(of: undoManager) { _, manager in viewModel.subtitleUndoManager = manager }
-        .sheet(isPresented: $viewModel.uiState.showSubtitleReview) {
-            SubtitleReviewSheet(viewModel: viewModel)
-                .frame(width: 600, height: 620)
+        .onChange(of: segments, initial: true) { _, cues in
+            timeline = CaptionTimeline(cues)
+            updatePlayhead(viewModel.audioPlaybackState.currentPlayerTime)
+        }
+        .onReceive(viewModel.audioPlaybackState.$currentPlayerTime) { time in
+            updatePlayhead(time)
+        }
+        .onChange(of: viewModel.canPlayImportedAudio) { _, _ in
+            updatePlayhead(viewModel.audioPlaybackState.currentPlayerTime)
+        }
+        .sheet(isPresented: exportPresented) {
+            SubtitleReviewPanel(viewModel: viewModel, forExport: true)
+                .frame(width: 840, height: 600)
                 .environment(\.locale, .init(identifier: viewModel.appLanguage))
         }
         .confirmationDialog(
@@ -217,17 +163,128 @@ struct TranscriptionView: View {
         }
     }
 
-    private func issuesBorderColor(for issues: [SubtitleQualityIssue]) -> Color {
-        if issues.contains(where: { $0.severity == .error }) {
-            return .red.opacity(0.7)
+}
+
+private struct SubtitleEditor: View {
+    @ObservedObject var viewModel: ContentViewModel
+    let playhead: Int?
+    @Binding var follow: Bool
+    @Environment(\.colorScheme) private var colorScheme
+
+    var body: some View {
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(spacing: 0) {
+                    ForEach(viewModel.transcriptionState.confirmedSegments.indices, id: \.self) { index in
+                        SubtitleEditorRow(
+                            viewModel: viewModel,
+                            index: index,
+                            selected: (viewModel.uiState.focusedSubtitleSegmentIndex ?? 0) == index,
+                            playing: playhead == index,
+                            follow: $follow
+                        )
+                        .id(index)
+                        Divider()
+                    }
+                }
+                .padding(.horizontal, 12)
+            }
+            .background(Color.transcriptionBackground(for: colorScheme))
+            .accessibilityIdentifier("transcription.editorView")
+            .onChange(of: viewModel.uiState.focusedSubtitleSegmentIndex, initial: true) { _, index in
+                if let index { proxy.scrollTo(index, anchor: .center) }
+            }
+            .onChange(of: follow ? playhead : nil) { _, index in
+                if let index { proxy.scrollTo(index, anchor: .center) }
+            }
         }
-        if issues.contains(where: { $0.severity == .warning }) {
-            return .orange.opacity(0.7)
+    }
+}
+
+private struct SubtitleEditorRow: View {
+    @ObservedObject var viewModel: ContentViewModel
+    let index: Int
+    let selected: Bool
+    let playing: Bool
+    @Binding var follow: Bool
+    @FocusState private var typing: Bool
+
+    var body: some View {
+        if viewModel.transcriptionState.confirmedSegments.indices.contains(index) {
+            let segment = viewModel.transcriptionState.confirmedSegments[index]
+            let issues = viewModel.qualityIssues(forSegmentAt: index)
+            VStack(alignment: .leading, spacing: 6) {
+                HStack(spacing: 8) {
+                    Button { viewModel.playTranscriptionSegment(at: index) } label: {
+                        Label("Replay Segment", systemImage: playing ? "waveform.circle.fill" : "play.circle")
+                            .labelStyle(.iconOnly)
+                    }
+                    .disabled(!viewModel.canPlayImportedAudio)
+                    .help("Replay Segment")
+                    .accessibilityIdentifier("transcription.replaySegment.\(index)")
+                    if viewModel.enableTimestamps {
+                        Button { viewModel.selectSubtitle(at: index) } label: {
+                            Text(TimeInterval(segment.start).formatTimeRange(to: TimeInterval(segment.end)))
+                                .font(.caption.monospacedDigit())
+                        }
+                    }
+                    if viewModel.enableSpeakerDiarization || viewModel.hasSpeakerReviewContext {
+                        if selected {
+                            SpeakerAssignmentMenu(viewModel: viewModel, index: index)
+                        } else if let speaker = viewModel.speakerAssignment(forSegmentAt: index) {
+                            let name = viewModel.speakerName(for: speaker.speakerID)
+                            Group {
+                                if name.isEmpty { Text("Speaker \(speaker.speakerID + 1)") }
+                                else { Text(verbatim: name) }
+                            }
+                            .font(.caption.weight(.medium))
+                            .foregroundStyle(CaptionTimeline.tint(for: speaker.speakerID))
+                            .lineLimit(1)
+                        } else {
+                            Text("Unassigned Speaker").font(.caption).foregroundStyle(.secondary)
+                        }
+                    }
+                    Spacer(minLength: 0)
+                    ForEach(issues.prefix(3)) { issue in SubtitleIssueBadge(issue: issue) }
+                    if selected { SubtitleSegmentToolButtons(viewModel: viewModel, index: index) }
+                }
+                .buttonStyle(.borderless)
+                if selected {
+                    if viewModel.enableTimestamps {
+                        SubtitleTimingFieldsView(viewModel: viewModel, index: index)
+                    }
+                    TextEditor(text: Binding(
+                        get: {
+                            let cues = viewModel.transcriptionState.confirmedSegments
+                            return cues.indices.contains(index) ? cues[index].text : ""
+                        },
+                        set: { viewModel.updateTranscriptionSegmentText(at: index, text: $0) }
+                    ))
+                    .font(.body)
+                    .focused($typing)
+                    .onChange(of: typing) { _, active in if active { follow = false } }
+                    .scrollContentBackground(.hidden)
+                    .frame(minHeight: 52)
+                    .padding(4)
+                    .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 4))
+                    .accessibilityIdentifier("transcription.segmentText.\(index)")
+                } else {
+                    Button { viewModel.selectSubtitle(at: index) } label: {
+                        (segment.text.isEmpty ? Text("Empty subtitle") : Text(verbatim: segment.text))
+                            .multilineTextAlignment(.leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityIdentifier("transcription.selectSegment.\(index)")
+                }
+            }
+            .padding(8)
+            .background(playing ? Color.accentColor.opacity(0.10) : .clear)
+            .overlay(alignment: .leading) {
+                if selected { Rectangle().fill(Color.accentColor).frame(width: 2) }
+            }
         }
-        if !issues.isEmpty {
-            return .blue.opacity(0.45)
-        }
-        return .clear
     }
 }
 
@@ -248,9 +305,14 @@ private struct SubtitleQualitySummaryView: View {
                     .foregroundStyle(summaryColor(errors: errors, warnings: warnings))
                 Text(summaryText(errors: errors, warnings: warnings, infos: infos))
                     .font(.subheadline.weight(.medium))
+                    .lineLimit(1)
                 Spacer()
                 Button {
-                    viewModel.openSubtitleReview()
+                    if viewModel.uiState.showSubtitleReview {
+                        viewModel.uiState.showSubtitleReview = false
+                    } else {
+                        viewModel.openSubtitleReview(filter: viewModel.uiState.subtitleIssueFilter)
+                    }
                 } label: {
                     Label("Review", systemImage: "list.bullet.rectangle")
                 }
@@ -459,6 +521,8 @@ private struct SubtitleTimingFieldsView: View {
 
 private struct SubtitleSearchReplaceBar: View {
     @ObservedObject var viewModel: ContentViewModel
+    let searchFocused: FocusState<Bool>.Binding
+    @State private var showDictionary = false
 
     var body: some View {
         HStack(spacing: 8) {
@@ -470,14 +534,17 @@ private struct SubtitleSearchReplaceBar: View {
                 set: { viewModel.uiState.subtitleSearchText = $0 }
             ))
             .textFieldStyle(.roundedBorder)
-            .frame(minWidth: 120)
+            .frame(minWidth: 72)
+            .focused(searchFocused)
+            .onSubmit { viewModel.focusNextSubtitleSearchMatch() }
 
             TextField("Replace", text: Binding(
                 get: { viewModel.uiState.subtitleReplaceText },
                 set: { viewModel.uiState.subtitleReplaceText = $0 }
             ))
             .textFieldStyle(.roundedBorder)
-            .frame(minWidth: 120)
+            .frame(minWidth: 72)
+            .onSubmit { viewModel.replaceNextSubtitleMatch() }
 
             Text("\(viewModel.subtitleSearchMatchCount())")
                 .font(.caption.monospacedDigit())
@@ -490,6 +557,8 @@ private struct SubtitleSearchReplaceBar: View {
                 Image(systemName: "arrow.down.circle")
             }
             .help("Next Match")
+            .accessibilityLabel(Text("Next Match"))
+            .keyboardShortcut("g", modifiers: .command)
 
             Button {
                 viewModel.replaceNextSubtitleMatch()
@@ -497,11 +566,22 @@ private struct SubtitleSearchReplaceBar: View {
                 Image(systemName: "arrow.triangle.2.circlepath")
             }
             .help("Replace Next")
+            .accessibilityLabel(Text("Replace Next"))
 
-            Button("All") {
+            Button {
                 viewModel.replaceAllSubtitleMatches()
+            } label: {
+                Label("Replace All", systemImage: "arrow.triangle.2.circlepath.circle").labelStyle(.iconOnly)
             }
             .help("Replace All")
+            Button { showDictionary = true } label: {
+                Label("Correction Dictionary", systemImage: "character.book.closed")
+                    .labelStyle(.iconOnly)
+            }
+            .help("Correction Dictionary")
+            .sheet(isPresented: $showDictionary) {
+                CaptionDictionaryView(viewModel: viewModel)
+            }
         }
         .buttonStyle(.borderless)
         .controlSize(.small)
@@ -564,7 +644,6 @@ private struct SpeakerNameEditorView: View {
                 Label("Speakers", systemImage: "person.2.fill")
                     .font(.caption.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .accessibilityIdentifier("speakerEditor.container")
                 Spacer()
                 Text("Next Analysis")
                     .font(.caption)
@@ -716,151 +795,154 @@ private struct SpeakerAssignmentMenu: View {
     }
 }
 
-private struct SubtitleReviewSheet: View {
+private struct SubtitleReviewPanel: View {
     @ObservedObject var viewModel: ContentViewModel
-    @Environment(\.dismiss) private var dismiss
+    let forExport: Bool
+    @State private var selectedID: String?
 
-    private var hasBlockingIssues: Bool {
-        viewModel.uiState.subtitleQualityIssues.contains { $0.severity == .error }
-    }
-
-    private var filteredIssues: [SubtitleQualityIssue] {
-        viewModel.uiState.subtitleQualityIssues.filter {
-            viewModel.uiState.subtitleIssueFilter.matches($0)
-        }
+    private func focus(_ issue: SubtitleQualityIssue) {
+        selectedID = issue.id
+        viewModel.focusSubtitleIssue(issue)
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 16) {
+        let allIssues = forExport ? viewModel.exportReviewIssues : viewModel.uiState.subtitleQualityIssues
+        let hasBlockingIssues = allIssues.contains { $0.severity == .error }
+        let issues = allIssues.filter(viewModel.uiState.subtitleIssueFilter.matches)
+            .sorted { $0.segmentIndex < $1.segmentIndex }
+        VStack(alignment: .leading, spacing: 8) {
             HStack {
-                Label(viewModel.uiState.subtitleReviewIsForExport ?
-                      LocalizedStringKey("Review Before Export") : LocalizedStringKey("Subtitle review"),
+                Label(forExport ? LocalizedStringKey("Review Before Export") : "Subtitle review",
                       systemImage: "checklist")
-                    .font(.title3.weight(.semibold))
+                    .font(.headline)
                     .accessibilityIdentifier("subtitleReview.sheet")
                 Spacer()
-            }
-
-            if viewModel.uiState.subtitleReviewIsForExport {
-                ExportOptionsView(viewModel: viewModel)
-            }
-
-            Picker("", selection: Binding(
-                get: { viewModel.uiState.subtitleIssueFilter },
-                set: { viewModel.uiState.subtitleIssueFilter = $0 }
-            )) {
-                ForEach(SubtitleIssueFilter.allCases) { filter in
-                    Text(filter.titleKey).tag(filter)
-                }
-            }
-            .pickerStyle(.menu)
-            .frame(maxWidth: 240, alignment: .leading)
-            .accessibilityLabel(Text("Subtitle Review Filter"))
-            .accessibilityIdentifier("subtitleReview.filterPicker")
-
-            if filteredIssues.isEmpty {
-                VStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle")
-                        .font(.title2)
-                        .foregroundStyle(.secondary)
-                    Text("No issues in this filter")
-                        .font(.subheadline.weight(.medium))
-                        .foregroundStyle(.secondary)
-                }
-                .frame(maxWidth: .infinity, maxHeight: .infinity)
-                .accessibilityIdentifier("subtitleReview.emptyFilter")
-            } else {
-                List(filteredIssues) { issue in
-                    HStack(alignment: .top, spacing: 10) {
-                        SubtitleIssueBadge(issue: issue)
-                            .padding(.top, 3)
-                        VStack(alignment: .leading, spacing: 3) {
-                            Text("Segment \(issue.segmentIndex + 1)")
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                            if viewModel.transcriptionState.confirmedSegments.indices.contains(issue.segmentIndex) {
-                                let segment = viewModel.transcriptionState.confirmedSegments[issue.segmentIndex]
-                                Text(TimeInterval(segment.start).formatTimeRange(to: TimeInterval(segment.end)))
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.secondary)
-                            }
-                            Text(LocalizedStringKey(issue.message))
-                                .font(.subheadline.weight(.medium))
-                            Text(LocalizedStringKey(issue.suggestion))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                        Spacer()
-                        Button {
-                            viewModel.playTranscriptionSegment(at: issue.segmentIndex)
-                        } label: {
-                            Image(systemName: "play.circle")
-                        }
-                        .buttonStyle(.borderless)
-                        .disabled(!viewModel.canPlayImportedAudio)
-                        .help("Replay Segment")
-                        .accessibilityLabel(Text("Replay Segment"))
-                        .accessibilityIdentifier("subtitleReview.replay.\(issue.segmentIndex)")
-                        Button {
-                            viewModel.focusSubtitleIssue(issue)
-                            dismiss()
-                        } label: {
-                            Image(systemName: "arrow.right.circle")
-                        }
-                        .buttonStyle(.borderless)
-                        .help("Go to Segment")
-                        .accessibilityLabel(Text("Go to Segment \(issue.segmentIndex + 1)"))
-                        .accessibilityIdentifier("subtitleReview.goToSegment.\(issue.segmentIndex)")
+                if !forExport {
+                    Button { viewModel.uiState.showSubtitleReview = false } label: {
+                        Label("Close", systemImage: "xmark").labelStyle(.iconOnly)
                     }
-                    .padding(.vertical, 4)
-                    .accessibilityIdentifier(
-                        "subtitleReview.issue.segment.\(issue.segmentIndex).\(issue.kind)"
-                    )
+                    .buttonStyle(.borderless)
                 }
             }
-
+            if forExport {
+                ScrollView { ExportOptionsView(viewModel: viewModel) }
+                    .frame(height: 300)
+            }
+            HStack(spacing: 4) {
+                Picker("Subtitle Review Filter", selection: $viewModel.uiState.subtitleIssueFilter) {
+                    ForEach(SubtitleIssueFilter.allCases) { filter in
+                        Text(filter.titleKey).tag(filter)
+                    }
+                }
+                .labelsHidden()
+                .frame(maxWidth: 220)
+                .accessibilityIdentifier("subtitleReview.filterPicker")
+                if !forExport {
+                    ForEach([-1, 1], id: \.self) { step in
+                        Button {
+                            if let target = CaptionTimeline.adjacentIssue(
+                                in: issues, selectedID: selectedID,
+                                focused: viewModel.uiState.focusedSubtitleSegmentIndex, step: step
+                            ) { focus(target) }
+                        } label: {
+                            Label(step < 0 ? LocalizedStringKey("Previous Issue") : "Next Issue",
+                                  systemImage: step < 0 ? "chevron.up" : "chevron.down")
+                                .labelStyle(.iconOnly)
+                        }
+                        .disabled(issues.isEmpty)
+                        .keyboardShortcut(step < 0 ? .upArrow : .downArrow, modifiers: [.command, .option])
+                    }
+                }
+            }
+            if issues.isEmpty {
+                Label("No issues in this filter", systemImage: "checkmark.circle")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    .accessibilityIdentifier("subtitleReview.emptyFilter")
+            } else {
+                ScrollViewReader { proxy in
+                    ScrollView {
+                        LazyVStack(spacing: 0) {
+                            ForEach(issues) { issue in
+                                issueRow(issue)
+                                    .padding(.horizontal, 4)
+                                    .background(selectedID == issue.id ? Color.accentColor.opacity(0.12) : .clear)
+                                    .id(issue.id)
+                                Divider()
+                            }
+                        }
+                    }
+                    .onChange(of: selectedID) { _, id in
+                        if let id { proxy.scrollTo(id, anchor: .center) }
+                    }
+                }
+            }
             HStack {
-                if viewModel.uiState.subtitleReviewIsForExport {
-                    Button("Cancel", role: .cancel) { dismiss() }
+                if forExport {
+                    Button("Cancel", role: .cancel) { viewModel.uiState.showSubtitleReview = false }
                         .accessibilityIdentifier("subtitleReview.cancelButton")
                 }
-                Button {
-                    viewModel.applySubtitleReviewQuickFixes()
-                } label: {
-                    Label("Quick Fix", systemImage: "wand.and.stars")
-                }
-                .disabled(!viewModel.uiState.subtitleQualityIssues.contains {
-                    $0.kind != .missingSpeaker && $0.kind != .defaultSpeakerName && $0.kind != .mixedSpeakers
-                })
-                .accessibilityIdentifier("subtitleReview.quickFixButton")
+                QuickFixButton(viewModel: viewModel)
+                    .disabled(forExport && viewModel.currentExportPreview == nil)
                 Spacer()
-                if hasBlockingIssues && viewModel.uiState.subtitleReviewIsForExport {
-                    Text("Fix errors before export")
-                        .font(.caption)
-                        .foregroundStyle(.red)
-                        .accessibilityIdentifier("subtitleReview.blockingMessage")
-                }
-                if viewModel.uiState.subtitleReviewIsForExport {
+                if forExport {
+                    if hasBlockingIssues {
+                        Text("Fix errors before export")
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                            .accessibilityIdentifier("subtitleReview.blockingMessage")
+                    }
                     Button {
                         viewModel.uiState.showSubtitleReview = false
                         Task {
                             await viewModel.exportTranscription(skipQualityReview: true)
                         }
                     } label: {
-                        Text(viewModel.uiState.subtitleQualityIssues.isEmpty
+                        Text(allIssues.isEmpty && !viewModel.exportPreviewHasWarnings
                              ? LocalizedStringKey("Export Subtitle") : LocalizedStringKey("Export Anyway"))
                     }
-                    .disabled(hasBlockingIssues || viewModel.isSpeakerDiarizationBusy ||
-                        (viewModel.selectedExportFileType == .fcpxml &&
-                            (!viewModel.frameRate.isFinite || !(1 ... 240).contains(viewModel.frameRate))))
+                    .disabled(hasBlockingIssues || viewModel.exportPreviewBlocksExport || viewModel.isSpeakerDiarizationBusy)
                     .accessibilityIdentifier("subtitleReview.exportAnywayButton")
-                } else {
-                    Button("Close") { dismiss() }
-                        .keyboardShortcut(.defaultAction)
+                    .buttonStyle(.borderedProminent)
                 }
             }
         }
-        .padding()
+        .padding(forExport ? 16 : 8)
+        .onChange(of: viewModel.uiState.subtitleIssueFilter) { _, _ in selectedID = nil }
+    }
+
+    private func issueRow(_ issue: SubtitleQualityIssue) -> some View {
+        HStack(alignment: .top, spacing: 8) {
+            SubtitleIssueBadge(issue: issue)
+            Button { focus(issue) } label: {
+                VStack(alignment: .leading, spacing: 4) {
+                    Text("Segment \(issue.segmentIndex + 1)").font(.caption).foregroundStyle(.secondary)
+                    if viewModel.transcriptionState.confirmedSegments.indices.contains(issue.segmentIndex) {
+                        let cue = viewModel.transcriptionState.confirmedSegments[issue.segmentIndex]
+                        Text(TimeInterval(cue.start).formatTimeRange(to: TimeInterval(cue.end)))
+                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                    }
+                    Text(LocalizedStringKey(issue.message)).font(.subheadline.weight(.medium))
+                    Text(LocalizedStringKey(issue.suggestion)).font(.caption).foregroundStyle(.secondary)
+                }
+                .fixedSize(horizontal: false, vertical: true)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .contentShape(Rectangle())
+            }
+            .help("Go to Segment")
+            .accessibilityIdentifier("subtitleReview.goToSegment.\(issue.segmentIndex)")
+            Button { viewModel.playTranscriptionSegment(at: issue.segmentIndex) } label: {
+                Label("Replay Segment", systemImage: "play.circle").labelStyle(.iconOnly)
+            }
+            .disabled(!viewModel.canPlayImportedAudio)
+            .help("Replay Segment")
+            .accessibilityIdentifier("subtitleReview.replay.\(issue.segmentIndex)")
+        }
+        .buttonStyle(.borderless)
+        .padding(.vertical, 4)
+        .accessibilityIdentifier("subtitleReview.issue.segment.\(issue.segmentIndex).\(issue.kind)")
     }
 }
 

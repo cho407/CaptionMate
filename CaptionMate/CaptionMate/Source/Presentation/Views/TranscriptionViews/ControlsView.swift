@@ -26,93 +26,74 @@ import SwiftUI
 struct ControlsView: View {
     @ObservedObject var viewModel: ContentViewModel
     @ObservedObject private var modelState: ModelManagementState
-    @Environment(\.colorScheme) private var colorScheme
-
-    private let contentMaxWidth: CGFloat = 960
 
     init(viewModel: ContentViewModel) {
         self.viewModel = viewModel
         modelState = viewModel.modelManagementState
     }
 
-    private var canStartTranscription: Bool {
-        viewModel.canChangeModel && modelState.modelState == .loaded &&
-            viewModel.audioState.importedAudioURL != nil &&
-            (!viewModel.enableSpeakerDiarization || viewModel.isSpeakerDiarizationAvailable)
+    private var isBusy: Bool {
+        viewModel.isBatchTranscribing || viewModel.audioState.isTranscribing || viewModel.isTranscriptionBusy ||
+            viewModel.isSpeakerDiarizationBusy || viewModel.isExporting
+    }
+
+    private var startHint: LocalizedStringKey? {
+        if viewModel.isBatchTranscribing { return "Wait for the batch to finish or cancel it." }
+        if isBusy { return "Wait for the current task to finish." }
+        if viewModel.audioState.importedAudioURL == nil { return "Import audio or video to start." }
+        if !viewModel.canChangeModel || modelState.modelState == .loading ||
+            modelState.modelState == .prewarming || modelState.modelState == .downloading ||
+            modelState.modelState == .unloading {
+            return "Wait for the model to finish preparing."
+        }
+        if modelState.modelState != .loaded { return "Select a model or download one in Manage Models." }
+        if viewModel.enableSpeakerDiarization && !viewModel.isSpeakerDiarizationAvailable {
+            return "Prepare the speaker model or turn off speaker diarization."
+        }
+        return nil
     }
 
     var body: some View {
-        VStack(spacing: 0) {
+        VStack(spacing: 8) {
             BasicSettingsView(viewModel: viewModel)
+                .disabled(isBusy)
 
-            VStack(spacing: 12) {
-                HStack(alignment: .center) {
-                    Button {
-                        guard viewModel.confirmDiscardingUnsavedChanges() else { return }
-                        viewModel.resetState()
-                    } label: {
-                        Label("Reset", systemImage: "arrow.clockwise")
-                    }
-                    .buttonStyle(BorderlessButtonStyle())
-                    .accessibilityIdentifier("Reset")
+            Divider()
+                .padding(.vertical, 8)
 
-                    Spacer()
+            if let startHint {
+                Label(startHint, systemImage: "info.circle")
+                    .font(.callout)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .frame(maxWidth: .infinity, alignment: .trailing)
+                    .accessibilityIdentifier("transcription.startHint")
+            }
 
-                    Button {
-                        viewModel.uiState.showAdvancedOptions.toggle()
-                    } label: {
-                        Label("Settings", systemImage: "slider.horizontal.3")
-                    }
-                    .buttonStyle(BorderlessButtonStyle())
-                    .accessibilityIdentifier("Settings")
+            HStack(spacing: 16) {
+                ViewThatFits(in: .horizontal) {
+                    secondaryActions.fixedSize()
+                    secondaryActions.labelStyle(.iconOnly)
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
-
-                HStack(alignment: .center) {
-                    Button {
-                        withAnimation {
-                            viewModel.selectFile()
-                        }
-                    } label: {
-                        Text("Import Files")
-                            .font(.headline)
-                            .padding(.horizontal, 8)
-                            .padding(.vertical, 8)
-                    }
-                    .fileImporter(
-                        isPresented: $viewModel.uiState.isFilePickerPresented,
-                        allowedContentTypes: [.audio],
-                        allowsMultipleSelection: true,
-                        onCompletion: viewModel.handleFilePicker
-                    )
-                    .lineLimit(1)
-                    .disabled(viewModel.audioState.isTranscribing ||
-                        viewModel.uiState.isTranscribingView)
-                    .accessibilityIdentifier("Import File")
-
-                    Spacer()
-                    Button("Start Transcription") {
-                        if let url = viewModel.audioState.importedAudioURL {
-                            viewModel.transcribeFile(path: url.path)
-                        }
+                Spacer(minLength: 0)
+                Button("Start Transcription") {
+                    guard let url = viewModel.audioState.importedAudioURL else { return }
+                    viewModel.transcribeFile(path: url.path)
+                    if viewModel.audioState.isTranscribing {
                         viewModel.uiState.isTranscribingView = true
                     }
-                    .simpleButtonStyle(
-                        background: canStartTranscription ? .accentColor : .brightGray,
-                        foreground: Color.controlButtonForeground(for: colorScheme),
-                        cornerRadius: 8,
-                        horizontalPadding: 16,
-                        verticalPadding: 10
-                    )
-                    .disabled(!canStartTranscription)
-                    .accessibilityIdentifier("Start Transcription")
                 }
-                .frame(maxWidth: .infinity, alignment: .leading)
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(startHint != nil)
+                .accessibilityIdentifier("Start Transcription")
+                .layoutPriority(1)
             }
-            .padding(.top, 12)
+            .disabled(isBusy)
+
             LocalProcessingNotice(viewModel: viewModel)
         }
-        .frame(maxWidth: contentMaxWidth)
+        .frame(maxWidth: 960)
         .frame(maxWidth: .infinity)
         .padding(.horizontal, 16)
         .padding(.bottom, 16)
@@ -123,6 +104,36 @@ struct ControlsView: View {
         .navigationDestination(isPresented: $viewModel.uiState.isTranscribingView) {
             TranscriptionView(viewModel: viewModel)
         }
+    }
+
+    private var secondaryActions: some View {
+        HStack(spacing: 16) {
+            if viewModel.audioState.importedAudioURL != nil {
+                Button(action: viewModel.selectFile) {
+                    Label("Import Files", systemImage: "folder")
+                }
+                .help("Import Files")
+                .accessibilityIdentifier("Import File")
+            }
+            Button {
+                guard viewModel.confirmDiscardingUnsavedChanges() else { return }
+                viewModel.resetState()
+            } label: {
+                Label("Reset", systemImage: "arrow.counterclockwise")
+            }
+            .disabled(viewModel.audioState.importedAudioURL == nil && !viewModel.canSaveCurrentProject)
+            .help("Reset")
+            .accessibilityIdentifier("Reset")
+
+            Button {
+                viewModel.uiState.showAdvancedOptions = true
+            } label: {
+                Label("Settings", systemImage: "slider.horizontal.3")
+            }
+            .help("Settings")
+            .accessibilityIdentifier("Settings")
+        }
+        .buttonStyle(.borderless)
     }
 }
 

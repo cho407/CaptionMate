@@ -34,6 +34,12 @@ struct AudioControlView: View {
         playbackState = contentViewModel.audioPlaybackState
     }
 
+    private var canReplaceMedia: Bool {
+        !contentViewModel.isBatchTranscribing && !contentViewModel.isTranscriptionBusy &&
+            !contentViewModel.isSpeakerDiarizationBusy && !contentViewModel.isExporting &&
+            !contentViewModel.uiState.isTranscribingView
+    }
+
     // 시간 포맷팅 함수 (소수점 둘째자리까지 포함)
     private func formatTimeDetailed(_ timeInSeconds: Double) -> String {
         let hours = Int(timeInSeconds) / 3600
@@ -65,21 +71,16 @@ struct AudioControlView: View {
                             .foregroundColor(.primary)
                             .lineLimit(1)
                         Spacer()
-                        // 파일 삭제 버튼
                         Button {
                             contentViewModel.deleteImportedAudio()
                         } label: {
-                            HStack(spacing: 4) {
-                                Image(systemName: "xmark.circle.fill")
-                                    .font(.system(size: 12))
-                                Text("Delete")
-                                    .font(.system(size: 12))
-                            }
-                            .foregroundColor(.red)
-                            .padding(.vertical, 4)
-                            .padding(.horizontal, 8)
+                            Label("Remove from Project", systemImage: "xmark.circle")
                         }
-                        .buttonStyle(BorderlessButtonStyle())
+                        .buttonStyle(.borderless)
+                        .disabled(!canReplaceMedia)
+                        .help("The original file stays on your Mac.")
+                        .accessibilityIdentifier("audio.removeButton")
+                        .layoutPriority(1)
                     }
                     .padding(.horizontal, 12)
                     .padding(.vertical, 8)
@@ -98,7 +99,7 @@ struct AudioControlView: View {
                                         )
 
                                         // 드래그 중일 때 파형 위에 오버레이 표시
-                                        if contentViewModel.uiState.isTargeted {
+                                        if canReplaceMedia && contentViewModel.uiState.isTargeted {
                                             ZStack {
                                                 // 배경 오버레이
                                                 Rectangle()
@@ -317,7 +318,11 @@ struct AudioControlView: View {
                 }
                 .background(Color.audioControlContainerBackground(for: colorScheme))
             } else {
-                AudioPlaceholderView(isTargeted: contentViewModel.uiState.isTargeted)
+                AudioPlaceholderView(
+                    isTargeted: canReplaceMedia && contentViewModel.uiState.isTargeted,
+                    openFiles: contentViewModel.selectFile
+                )
+                .disabled(!canReplaceMedia)
             }
             if !contentViewModel.batchQueue.isEmpty {
                 BatchQueueView(viewModel: contentViewModel)
@@ -325,8 +330,9 @@ struct AudioControlView: View {
             // 하단 컨드롤러
             ControlsView(viewModel: contentViewModel)
         }
-        .onDrop(of: [UTType.fileURL.identifier],
+        .onDrop(of: canReplaceMedia ? [UTType.fileURL.identifier] : [],
                 isTargeted: $contentViewModel.uiState.isTargeted) { providers in
+            guard canReplaceMedia else { return false }
             contentViewModel.handleDroppedFiles(providers: providers)
             return true
         }
@@ -348,15 +354,100 @@ struct AudioControlView: View {
 
 private struct BatchQueueView: View {
     @ObservedObject var viewModel: ContentViewModel
+    @ObservedObject private var modelState: ModelManagementState
+
+    init(viewModel: ContentViewModel) {
+        self.viewModel = viewModel
+        modelState = viewModel.modelManagementState
+    }
+
+    private var position: String {
+        let index = viewModel.isBatchTranscribing ? viewModel.batchProgress?.currentIndex : viewModel.currentBatchIndex
+        return "\((index ?? 0) + 1)/\(viewModel.batchQueue.count)"
+    }
+
+    private var stage: LocalizedStringKey {
+        if viewModel.batchProgress?.isCancelled == true { return "Cancelling..." }
+        let speakers = viewModel.transcriptionState.speakerDiarization
+        if speakers.isRunning { return speakers.titleKey }
+        return viewModel.audioState.isTranscribing ? "Transcribing" : "Preparing Audio"
+    }
+
+    private var startHelp: LocalizedStringKey {
+        if modelState.modelState != .loaded { return "Load Model" }
+        if viewModel.enableSpeakerDiarization, !modelState.isSpeakerDiarizationModelReady {
+            return "Speaker model is not ready."
+        }
+        return "Transcribe from this file onward. Each transcript is saved as a separate local project."
+    }
 
     var body: some View {
+        VStack(spacing: 4) {
+            HStack(spacing: 8) {
+                Label("Batch \(position)", systemImage: "tray.2")
+                    .font(.caption.weight(.medium).monospacedDigit())
+                    .fixedSize()
+
+                if let progress = viewModel.batchProgress {
+                    let saved = "\(progress.saved)/\(progress.total)"
+                    Text("Projects saved: \(saved)")
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("batch.saved")
+                }
+
+                Spacer(minLength: 0)
+
+                if viewModel.isBatchTranscribing {
+                    if let index = viewModel.batchProgress?.currentIndex,
+                       viewModel.batchQueue.indices.contains(index) {
+                        Text(viewModel.batchQueue[index].displayName)
+                            .truncationMode(.middle)
+                            .foregroundStyle(.secondary)
+                            .layoutPriority(-1)
+                    }
+                    Text(stage)
+                        .font(.caption.weight(.medium))
+                    Button("Cancel") {
+                        viewModel.cancelBatchTranscription()
+                    }
+                    .disabled(viewModel.batchProgress?.isCancelled == true)
+                    .accessibilityIdentifier("batch.cancel")
+                } else {
+                    if !viewModel.transcriptionState.confirmedSegments.isEmpty {
+                        Button("Edit Subtitles") {
+                            viewModel.beginSubtitleEditing()
+                            viewModel.uiState.isTranscribingView = true
+                        }
+                    } else if viewModel.batchQueue.count > 1 {
+                        Button("Transcribe Batch") {
+                            viewModel.startBatchTranscription()
+                        }
+                        .disabled(!viewModel.canStartBatchTranscription)
+                        .help(startHelp)
+                        .accessibilityIdentifier("batch.start")
+                    }
+                    manualControls
+                }
+            }
+            .lineLimit(1)
+
+            if viewModel.isBatchTranscribing, let kit = viewModel.whisperKit,
+               viewModel.isTranscriptionProgressVisible {
+                ProgressView(kit.progress)
+                    .progressViewStyle(.linear)
+                    .labelsHidden()
+            }
+        }
+        .font(.caption)
+        .controlSize(.small)
+        .padding(.horizontal, 16)
+        .padding(.vertical, 8)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
+    }
+
+    private var manualControls: some View {
         HStack(spacing: 8) {
-            Label("Batch \(viewModel.batchProgressText)", systemImage: "tray.2")
-                .font(.caption.weight(.medium))
-                .lineLimit(1)
-
-            Spacer()
-
             Button {
                 viewModel.loadPreviousBatchItem()
             } label: {
@@ -399,10 +490,6 @@ private struct BatchQueueView: View {
             .help("Clear Batch")
         }
         .buttonStyle(.borderless)
-        .controlSize(.small)
-        .padding(.horizontal, 12)
-        .padding(.vertical, 6)
-        .background(Color(nsColor: .controlBackgroundColor).opacity(0.65))
     }
 }
 

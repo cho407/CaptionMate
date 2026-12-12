@@ -23,6 +23,7 @@
 
 import SwiftUI
 
+import UniformTypeIdentifiers
 #if os(macOS)
 import AppKit
 #endif
@@ -32,10 +33,12 @@ struct CaptionMateApp: App {
     @NSApplicationDelegateAdaptor(ProjectCloseGuard.self) private var projectCloseGuard
     @StateObject var contentViewModel: ContentViewModel = .init()
     @State private var showLegalInfo = false
+    @State private var openSubtitles = false
 
     var body: some Scene {
         Window("CaptionMate", id: "main") {
             ContentView(viewModel: contentViewModel)
+                .projectRecovery(viewModel: contentViewModel)
                 .frame(minWidth: 1000, minHeight: 700)
                 .background(ProjectWindowCloseGuard(closeGuard: projectCloseGuard))
                 .environment(\.locale, Locale(identifier: contentViewModel.appLanguage))
@@ -52,6 +55,13 @@ struct CaptionMateApp: App {
                 .onChange(of: contentViewModel.appLanguage) { _, _ in
                     refreshMenuBarLocalization()
                 }
+                .fileImporter(isPresented: $openSubtitles, allowedContentTypes: [
+                    SubtitleFileType.srt.utType, SubtitleFileType.vtt.utType,
+                ]) { result in
+                    if case let .success(url) = result {
+                        Task { await contentViewModel.importSubtitles(from: url) }
+                    }
+                }
                 .sheet(isPresented: $showLegalInfo) {
                     LegalView()
                         .environment(\.locale, Locale(identifier: contentViewModel.appLanguage))
@@ -59,12 +69,23 @@ struct CaptionMateApp: App {
         }
         .environment(\.locale, Locale(identifier: contentViewModel.appLanguage))
         .commands {
+            CommandGroup(after: .newItem) {
+                let importBusy = !contentViewModel.canChangeModel || contentViewModel.isExporting ||
+                    contentViewModel.uiState.isFilePickerPresented || openSubtitles
+                Button(localizedMenuBarText("Import File")) { contentViewModel.selectFile() }
+                    .keyboardShortcut("o", modifiers: .command)
+                    .disabled(importBusy)
+                Button(localizedMenuBarText("Open Subtitles…")) { openSubtitles = true }
+                    .keyboardShortcut("o", modifiers: [.command, .shift])
+                    .disabled(importBusy)
+            }
             CommandGroup(replacing: .saveItem) {
                 Button(localizedMenuBarText("Save Project")) {
                     contentViewModel.saveCurrentProject()
                 }
                 .keyboardShortcut("s", modifiers: .command)
-                .disabled(!contentViewModel.canSaveCurrentProject || contentViewModel.projectLibraryState.isSaving)
+                .disabled(!contentViewModel.canSaveCurrentProject || contentViewModel.isBatchTranscribing ||
+                    contentViewModel.projectLibraryState.isSaving)
             }
 
             CommandMenu(localizedMenuBarText("Shortcuts")) {

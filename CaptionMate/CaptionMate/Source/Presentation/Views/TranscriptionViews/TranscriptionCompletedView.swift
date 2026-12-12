@@ -23,6 +23,7 @@ struct TranscriptionReadBlock: Identifiable, Equatable {
     var end: Float
     var text: String
     let speakerID: Int?
+    var lastIndex: Int
 
     static func grouped(
         segments: [TranscriptionSegment],
@@ -40,9 +41,13 @@ struct TranscriptionReadBlock: Identifiable, Equatable {
                 : nil
 
             if let lastIndex = blocks.indices.last,
-               blocks[lastIndex].speakerID == speakerID {
+               blocks[lastIndex].speakerID == speakerID,
+               segment.start - blocks[lastIndex].end < 1.5,
+               segment.end - blocks[lastIndex].start <= 20,
+               blocks[lastIndex].text.count + text.count < 240 {
                 blocks[lastIndex].end = max(blocks[lastIndex].end, segment.end)
                 blocks[lastIndex].text += " \(text)"
+                blocks[lastIndex].lastIndex = index
             } else {
                 blocks.append(
                     Self(
@@ -50,7 +55,8 @@ struct TranscriptionReadBlock: Identifiable, Equatable {
                         start: segment.start,
                         end: segment.end,
                         text: text,
-                        speakerID: speakerID
+                        speakerID: speakerID,
+                        lastIndex: index
                     )
                 )
             }
@@ -62,6 +68,8 @@ struct TranscriptionReadBlock: Identifiable, Equatable {
 
 struct TranscriptionModeHeader: View {
     @ObservedObject var viewModel: ContentViewModel
+    let currentIndex: Int?
+    let find: () -> Void
     @Environment(\.undoManager) private var undoManager
 
     private var title: LocalizedStringKey {
@@ -103,8 +111,30 @@ struct TranscriptionModeHeader: View {
                     viewModel.transcriptionState.speakerDiarization.isRunning ? Color.secondary :
                         (viewModel.uiState.isSubtitleEditing ? Color.primary : Color.green)
                 )
-
+                .lineLimit(1)
+                .layoutPriority(1)
+                if viewModel.canSaveCurrentProject {
+                    Button { viewModel.saveCurrentProject() } label: {
+                        let dirty = viewModel.hasUnsavedProjectChanges
+                        let status = Label(dirty ? LocalizedStringKey("Unsaved changes") : "Project Saved",
+                                           systemImage: dirty ? "square.and.arrow.down" : "checkmark.circle")
+                        ViewThatFits(in: .horizontal) {
+                            status.fixedSize()
+                            status.labelStyle(.iconOnly)
+                        }
+                        .font(.caption)
+                    }
+                    .buttonStyle(.borderless)
+                    .disabled(viewModel.projectLibraryState.isSaving)
+                    .help("Save Project")
+                }
                 Spacer()
+                Button(action: find) {
+                    Label("Find", systemImage: "magnifyingglass").labelStyle(.iconOnly)
+                }
+                .keyboardShortcut("f", modifiers: .command)
+                .help("Find")
+                .disabled(viewModel.transcriptionState.confirmedSegments.isEmpty)
 
                 if viewModel.uiState.isSubtitleEditing {
                     Button { undoManager?.undo() } label: {
@@ -126,20 +156,23 @@ struct TranscriptionModeHeader: View {
                             viewModel.applySubtitleEdits()
                         }
                     } label: {
-                        Label("Apply Changes", systemImage: "checkmark")
+                        Label("Finish Editing", systemImage: "checkmark")
                     }
                     .buttonStyle(.borderedProminent)
+                    .fixedSize()
                     .keyboardShortcut(.return, modifiers: [.command])
                     .accessibilityIdentifier("transcription.applyEditsButton")
                 } else {
                     Button {
                         withAnimation(.easeInOut(duration: 0.16)) {
                             viewModel.beginSubtitleEditing()
+                            viewModel.uiState.focusedSubtitleSegmentIndex = currentIndex
                         }
                     } label: {
                         Label("Edit Subtitles", systemImage: "pencil")
                     }
                     .buttonStyle(.bordered)
+                    .fixedSize()
                     .accessibilityIdentifier("transcription.editButton")
                 }
             }
@@ -152,87 +185,110 @@ struct TranscriptionModeHeader: View {
 
 struct TranscriptionCompletedView: View {
     @ObservedObject var viewModel: ContentViewModel
+    let currentIndex: Int?
+    let followsPlayback: Bool
     @Environment(\.colorScheme) private var colorScheme
 
-    private var readBlocks: [TranscriptionReadBlock] {
-        TranscriptionReadBlock.grouped(
+    @State private var blocks: [TranscriptionReadBlock] = []
+
+    private func groupParagraphs() {
+        blocks = TranscriptionReadBlock.grouped(
             segments: viewModel.transcriptionState.confirmedSegments,
             speakerAssignments: viewModel.transcriptionState.speakerAssignments
         )
     }
 
     var body: some View {
-        ScrollView {
-            LazyVStack(alignment: .leading, spacing: 18) {
-
-                ForEach(readBlocks) { block in
-                    VStack(alignment: .leading, spacing: 6) {
-                        if block.speakerID != nil || viewModel.hasSpeakerReviewContext ||
-                            viewModel.enableTimestamps || viewModel.canPlayImportedAudio {
-                            HStack(spacing: 10) {
-                                Button {
-                                    viewModel.playAudioRange(start: block.start, end: block.end)
-                                } label: {
-                                    Label("Replay Segment", systemImage: "play.circle")
-                                        .labelStyle(.iconOnly)
-                                }
-                                .buttonStyle(.borderless)
-                                .disabled(!viewModel.canPlayImportedAudio)
-                                .help("Replay Segment")
-                                .accessibilityIdentifier("transcription.replayBlock.\(block.id)")
-                                if let speakerID = block.speakerID {
-                                    speakerLabel(for: speakerID)
-                                        .accessibilityIdentifier(
-                                            "transcription.completedSpeaker.\(block.id)"
-                                        )
-                                } else if viewModel.hasSpeakerReviewContext {
-                                    Label("Unassigned Speaker", systemImage: "person.crop.circle.badge.questionmark")
-                                        .font(.caption)
-                                        .foregroundStyle(.secondary)
-                                }
-
-                                if viewModel.enableTimestamps {
-                                    Text(
-                                        TimeInterval(block.start)
-                                            .formatTimeRange(to: TimeInterval(block.end))
-                                    )
-                                    .font(.caption.monospacedDigit())
-                                    .foregroundStyle(.tertiary)
-                                }
-                            }
-                        }
-
-                        Text(block.text)
-                            .font(.body)
-                            .lineSpacing(3)
-                            .multilineTextAlignment(.leading)
-                            .frame(maxWidth: .infinity, alignment: .leading)
-                            .accessibilityIdentifier(
-                                "transcription.completedText.\(block.id)"
-                            )
+        let activeID = currentIndex.flatMap { index in
+            blocks.last { $0.id <= index && index <= $0.lastIndex }?.id
+        }
+        ScrollViewReader { proxy in
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 16) {
+                    ForEach(blocks) { block in
+                        paragraph(block, active: block.id == activeID)
                     }
-                    .frame(maxWidth: .infinity, alignment: .leading)
-                    .accessibilityElement(children: .contain)
-                    .accessibilityIdentifier("transcription.completedBlock.\(block.id)")
+                    if viewModel.enableDecoderPreview {
+                        Text(viewModel.transcriptionState.currentText)
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
+                .padding(12)
+            }
+            .background(Color.transcriptionBackground(for: colorScheme))
+            .frame(maxWidth: .infinity)
+            .defaultScrollAnchor(.top)
+            .textSelection(.enabled)
+            .accessibilityIdentifier("transcription.completedView")
+            .onChange(of: followsPlayback ? activeID : nil, initial: true) { _, id in
+                if let id { proxy.scrollTo(id, anchor: .center) }
+            }
+        }
+        .onChange(of: viewModel.transcriptionState.confirmedSegments, initial: true) { groupParagraphs() }
+        .onChange(of: viewModel.transcriptionState.speakerAssignments) { groupParagraphs() }
+    }
 
-                if viewModel.enableDecoderPreview {
-                    Text(viewModel.transcriptionState.currentText)
+    private func paragraph(_ block: TranscriptionReadBlock, active: Bool) -> some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                Button { viewModel.playAudioRange(start: block.start, end: block.end) } label: {
+                    Label("Replay Segment", systemImage: "play.circle").labelStyle(.iconOnly)
+                }
+                .buttonStyle(.borderless)
+                .disabled(!viewModel.canPlayImportedAudio)
+                .help("Replay Segment")
+                .accessibilityIdentifier("transcription.replayBlock.\(block.id)")
+                if let speakerID = block.speakerID {
+                    speakerLabel(for: speakerID)
+                        .accessibilityIdentifier("transcription.completedSpeaker.\(block.id)")
+                } else if viewModel.hasSpeakerReviewContext {
+                    Label("Unassigned Speaker", systemImage: "person.crop.circle.badge.questionmark")
                         .font(.caption)
                         .foregroundStyle(.secondary)
-                        .multilineTextAlignment(.leading)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .padding(.top, 8)
+                }
+                if viewModel.enableTimestamps {
+                    Text(TimeInterval(block.start).formatTimeRange(to: TimeInterval(block.end)))
+                        .font(.caption.monospacedDigit())
+                        .foregroundStyle(.secondary)
                 }
             }
-            .padding(.horizontal, 18)
-            .padding(.vertical, 14)
+            Text(attributedText(for: block))
+                .font(.body)
+                .lineSpacing(3)
+                .multilineTextAlignment(.leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .environment(\.openURL, OpenURLAction { url in
+                    guard url.scheme == "captionmate-cue", let index = Int(url.lastPathComponent) else { return .discarded }
+                    viewModel.selectSubtitle(at: index)
+                    return .handled
+                })
+                .accessibilityIdentifier("transcription.completedText.\(block.id)")
         }
-        .background(Color.transcriptionBackground(for: colorScheme))
-        .frame(maxWidth: .infinity)
-        .defaultScrollAnchor(.top)
-        .textSelection(.enabled)
-        .accessibilityIdentifier("transcription.completedView")
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(8)
+        .background(active ? Color.accentColor.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 6))
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("transcription.completedBlock.\(block.id)")
+    }
+
+    private func attributedText(for block: TranscriptionReadBlock) -> AttributedString {
+        let cues = viewModel.transcriptionState.confirmedSegments
+        guard viewModel.canPlayImportedAudio, cues.indices.contains(block.lastIndex) else {
+            return AttributedString(block.text)
+        }
+        var paragraph = AttributedString()
+        for index in block.id ... block.lastIndex {
+            let text = cues[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !text.isEmpty else { continue }
+            var phrase = AttributedString(text)
+            phrase.link = URL(string: "captionmate-cue://subtitle/\(index)")
+            phrase.foregroundColor = index == currentIndex ? Color.accentColor : .primary
+            if !paragraph.characters.isEmpty { paragraph.append(AttributedString(" ")) }
+            paragraph.append(phrase)
+        }
+        return paragraph
     }
 
     @ViewBuilder
@@ -250,6 +306,6 @@ struct TranscriptionCompletedView: View {
             Image(systemName: "person.fill")
         }
         .font(.subheadline.weight(.semibold))
-        .foregroundStyle(.secondary)
+        .foregroundStyle(CaptionTimeline.tint(for: speakerID))
     }
 }

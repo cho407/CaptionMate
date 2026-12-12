@@ -40,6 +40,12 @@
 			membershipExceptions = (
 				CaptionMateTests/CancellableAudioWorkTests.swift,
 				CaptionMateTests/CaptionMateTests.swift,
+				CaptionMateTests/BatchTests.swift,
+				CaptionMateTests/CaptionWorkspaceTests.swift,
+				CaptionMateTests/ExportTests.swift,
+				CaptionMateTests/MediaTests.swift,
+				CaptionMateTests/QuickFixTests.swift,
+				CaptionMateTests/RecoveryTests.swift,
 				CaptionMateUITests/CaptionMateUITests.swift,
 				CaptionMateUITests/CaptionMateUITestsLaunchTests.swift,
 			);
@@ -58,6 +64,12 @@
 			membershipExceptions = (
 				CaptionMateTests/CancellableAudioWorkTests.swift,
 				CaptionMateTests/CaptionMateTests.swift,
+				CaptionMateTests/BatchTests.swift,
+				CaptionMateTests/CaptionWorkspaceTests.swift,
+				CaptionMateTests/ExportTests.swift,
+				CaptionMateTests/MediaTests.swift,
+				CaptionMateTests/QuickFixTests.swift,
+				CaptionMateTests/RecoveryTests.swift,
 			);
 			target = 9941C9AA2D6A137A0086EB91 /* CaptionMateTests */;
 		};

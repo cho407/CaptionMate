@@ -29,7 +29,7 @@ struct TranscriptionControlView: View {
     @State private var showDiagnostics = false
     var body: some View {
         VStack {
-            DisclosureGroup("Decoder Diagnostics", isExpanded: $showDiagnostics) {
+            if showDiagnostics {
                 HStack(spacing: 12) {
                     Text("\(viewModel.transcriptionState.effectiveRealTimeFactor, specifier: "%.3f") RTF")
                     Spacer()
@@ -41,9 +41,8 @@ struct TranscriptionControlView: View {
                     Text("First token: \(viewModel.transcriptionState.firstTokenTime - viewModel.transcriptionState.pipelineStart, specifier: "%.2f")s")
                 }
                 .font(.caption.monospacedDigit())
+                .padding(.vertical, 4)
             }
-            .padding()
-            .frame(maxWidth: .infinity)
             Divider()
             HStack {
                 Button {
@@ -61,7 +60,14 @@ struct TranscriptionControlView: View {
                 .lineLimit(1)
                 .disabled(viewModel.audioState.isTranscribing)
                 .accessibilityIdentifier("transcription.backButton")
-                .padding()
+
+                Button {
+                    showDiagnostics.toggle()
+                } label: {
+                    Label("Decoder Diagnostics", systemImage: "speedometer").labelStyle(.iconOnly)
+                }
+                .help("Decoder Diagnostics")
+                .buttonStyle(.borderless)
 
                 Spacer()
 
@@ -86,6 +92,8 @@ struct TranscriptionControlView: View {
                 .disabled(viewModel.transcriptionResult == nil || viewModel.isExporting ||
                     viewModel.isSpeakerDiarizationBusy)
                 .accessibilityIdentifier("transcription.exportButton")
+                .buttonStyle(.borderedProminent)
+                .keyboardShortcut("e", modifiers: [.command, .shift])
             }
             LocalProcessingNotice(viewModel: viewModel)
         }
