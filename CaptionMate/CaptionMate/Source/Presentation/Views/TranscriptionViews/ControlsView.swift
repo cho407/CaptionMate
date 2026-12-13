@@ -48,7 +48,7 @@ struct ControlsView: View {
         }
         if modelState.modelState != .loaded { return "Select a model or download one in Manage Models." }
         if viewModel.enableSpeakerDiarization && !viewModel.isSpeakerDiarizationAvailable {
-            return "Prepare the speaker model or turn off speaker diarization."
+            return "Open Manage Models to prepare the speaker model, or turn off speaker diarization."
         }
         return nil
     }
@@ -65,7 +65,10 @@ struct ControlsView: View {
                 Label(startHint, systemImage: "info.circle")
                     .font(.callout)
                     .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
+                    // A split view measures at zero width too. An unbounded hint can
+                    // otherwise make the whole window taller than the screen.
+                    .lineLimit(2)
+                    .help(Text(startHint))
                     .frame(maxWidth: .infinity, alignment: .trailing)
                     .accessibilityIdentifier("transcription.startHint")
             }

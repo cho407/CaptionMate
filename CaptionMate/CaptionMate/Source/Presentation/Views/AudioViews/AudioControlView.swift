@@ -35,9 +35,7 @@ struct AudioControlView: View {
     }
 
     private var canReplaceMedia: Bool {
-        !contentViewModel.isBatchTranscribing && !contentViewModel.isTranscriptionBusy &&
-            !contentViewModel.isSpeakerDiarizationBusy && !contentViewModel.isExporting &&
-            !contentViewModel.uiState.isTranscribingView
+        contentViewModel.canImportFiles && !contentViewModel.uiState.isTranscribingView
     }
 
     // 시간 포맷팅 함수 (소수점 둘째자리까지 포함)

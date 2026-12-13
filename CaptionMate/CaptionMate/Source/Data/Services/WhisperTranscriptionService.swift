@@ -14,9 +14,24 @@
 //  limitations under the License.
 //
 
+import CaptionMateKit
 import WhisperKit
 
+extension WordTiming: @retroactive SpeechInterval {}
+extension TranscriptionSegment: @retroactive RecognizedCue {}
+
 enum WhisperTranscriptionService {
+    static func trimPadding(in result: TranscriptionResult, sampleCount: Int) {
+        let duration = Float(sampleCount) / Float(WhisperKit.sampleRate)
+        var segments = result.segments
+        let count = segments.count
+        RecognitionTimeline.trimPadding(&segments, duration: duration)
+        if segments.count != count {
+            result.text = segments.lazy.map(\.text).joined(separator: " ")
+        }
+        result.segments = segments
+    }
+
     static func transcribe(
         samples: [Float],
         using kit: WhisperKit,

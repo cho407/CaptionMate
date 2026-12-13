@@ -71,29 +71,33 @@ struct TranscriptionControlView: View {
 
                 Spacer()
 
-                // 자막 내보내기 버튼
                 Button {
-                    viewModel.openSubtitleReview(forExport: true)
+                    Task { await viewModel.exportTranscription(skipQualityReview: false) }
+                } label: {
+                    Label("Output preview", systemImage: "doc.text.magnifyingglass")
+                }
+                .disabled(!viewModel.canExportTranscription)
+                .accessibilityIdentifier("transcription.exportPreviewButton")
+
+                Button {
+                    Task { await viewModel.exportTranscription() }
                 } label: {
                     HStack {
                         if viewModel.isExporting {
-                            ProgressView()
-                                .scaleEffect(0.7)
+                            ProgressView().controlSize(.small)
                         }
                         Label(
                             viewModel.isExporting ? "Exporting" : "Export Subtitle",
-                            systemImage: "laptopcomputer.and.arrow.down"
+                            systemImage: "square.and.arrow.up"
                         )
                         .font(.headline)
                         .padding(8)
                     }
                 }
                 .environment(\.locale, .init(identifier: viewModel.appLanguage))
-                .disabled(viewModel.transcriptionResult == nil || viewModel.isExporting ||
-                    viewModel.isSpeakerDiarizationBusy)
+                .disabled(!viewModel.canExportTranscription)
                 .accessibilityIdentifier("transcription.exportButton")
                 .buttonStyle(.borderedProminent)
-                .keyboardShortcut("e", modifiers: [.command, .shift])
             }
             LocalProcessingNotice(viewModel: viewModel)
         }

@@ -17,6 +17,55 @@
 import Foundation
 import WhisperKit
 
+/// The review and the save panel edit a draft, never the document or its stored preferences.
+struct SubtitleExportOptions: Equatable, Sendable {
+    var format: SubtitleFileType
+    var preset: SubtitleExportPreset
+    var frameRate: Double
+    var includeLabels: Bool
+    var wordOutput: Bool
+    var revealInFinder: Bool
+    private(set) var invalidFrameRateInput = false
+
+    // Legacy YouTube projects use the General layout and rate. Keep their stored key on round-trip.
+    static let visiblePresets = SubtitleExportPreset.allCases.filter { $0 != .youtube }
+    var visiblePreset: SubtitleExportPreset {
+        get { preset == .youtube ? .general : preset }
+        set {
+            guard newValue != visiblePreset else { return }
+            preset = newValue
+            frameRate = newValue.frameRate
+            invalidFrameRateInput = false
+        }
+    }
+
+    var frameRateIsValid: Bool {
+        format != .fcpxml || (!invalidFrameRateInput && WriteFCPXML.accepts(frameRate: frameRate))
+    }
+
+    static func rateStyle(locale: Locale) -> FloatingPointFormatStyle<Double> {
+        .number.locale(locale).grouping(.never).precision(.fractionLength(0 ... 3))
+    }
+
+    mutating func editFrameRate(_ text: String, locale: Locale) {
+        let parts = text.components(separatedBy: locale.decimalSeparator ?? ".")
+        guard parts.count <= 2, parts.allSatisfy({ !$0.isEmpty && $0.allSatisfy(\.isWholeNumber) }),
+              parts.count == 1 || parts[1].count <= 3,
+              let value = try? Double(text, format: Self.rateStyle(locale: locale), lenient: false),
+              WriteFCPXML.accepts(frameRate: value) else {
+            invalidFrameRateInput = true
+            return
+        }
+        invalidFrameRateInput = false
+        frameRate = value
+    }
+
+    mutating func chooseFormat(_ format: SubtitleFileType) {
+        self.format = format
+        invalidFrameRateInput = false
+    }
+}
+
 /// Copy-on-write snapshot. Only inputs that affect the writer's cues or their review belong here.
 struct SubtitleExportRequest: Equatable, Sendable {
     let segments: [TranscriptionSegment]
@@ -66,7 +115,11 @@ struct SubtitleExportRequest: Equatable, Sendable {
             if assignment != nil { output.hasAssignedSpeakers = true }
             if format.supportsCaptionLayout {
                 // Never modify the aligned words used for recovery, editing, or JSON.
-                segment.words = wordOutput ? outputWords(for: segment, assignment: assignment, name: name) : nil
+                // With sentence output, only check until we find a usable alignment for the picker.
+                let aligned = wordOutput || !output.hasWordTimings
+                    ? outputWords(for: segment, assignment: assignment, name: name) : nil
+                if aligned != nil { output.hasWordTimings = true }
+                segment.words = wordOutput ? aligned : nil
             }
             segment.text = text
             if let last = output.segments.indices.last,
@@ -123,8 +176,9 @@ struct SubtitleExportRequest: Equatable, Sendable {
         guard let words = segment.words, !words.isEmpty else { return nil }
         var remaining = segment.text[...]
         var previousStart = segment.start
+        var hasWord = false
         var clean: [WordTiming] = []
-        clean.reserveCapacity(words.count)
+        if wordOutput { clean.reserveCapacity(words.count) }
         for var word in words {
             let surface = word.word.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !surface.isEmpty else { continue }
@@ -133,11 +187,14 @@ struct SubtitleExportRequest: Equatable, Sendable {
                   word.end <= segment.end, remaining.hasPrefix(surface) else { return nil }
             remaining = remaining.dropFirst(surface.count)
             previousStart = word.start
-            word.word = outputText(surface, assignment: assignment, name: name)
-            clean.append(word)
+            hasWord = true
+            if wordOutput {
+                word.word = outputText(surface, assignment: assignment, name: name)
+                clean.append(word)
+            }
         }
-        guard !clean.isEmpty, remaining.allSatisfy(\.isWhitespace) else { return nil }
-        return clean
+        guard hasWord, remaining.allSatisfy(\.isWhitespace) else { return nil }
+        return wordOutput ? clean : words
     }
 }
 
@@ -178,12 +235,19 @@ struct SubtitleExportPlan: Sendable {
     fileprivate(set) var fallbackCues: [Int] = []
     fileprivate(set) var reviewIssues: [SubtitleQualityIssue]
     fileprivate(set) var hasAssignedSpeakers = false
+    fileprivate(set) var hasWordTimings = false
     fileprivate(set) var hasInvalidTiming = false
+    let documentWarningCount: Int
+
+    var hasBlockingIssues: Bool {
+        hasInvalidTiming || reviewIssues.contains { $0.severity == .error }
+    }
 
     fileprivate init(request: SubtitleExportRequest) {
         self.request = request
         // Editing uses the general-purpose checker. Only this output review uses final cue layout.
         reviewIssues = request.documentIssues.filter { $0.kind != .longLine }
+        documentWarningCount = reviewIssues.reduce(0) { $0 + ($1.severity == .warning ? 1 : 0) }
     }
 
     fileprivate mutating func appendCue(source: Int, start: Float, end: Float, text: String) {

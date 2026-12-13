@@ -57,7 +57,7 @@ struct SettingsView: View {
     var body: some View {
         VStack(spacing: 0) {
             HStack {
-                Label("decoding_options", systemImage: "slider.horizontal.3")
+                Label("Settings", systemImage: "slider.horizontal.3")
                     .font(.title3.weight(.semibold))
                     .accessibilityIdentifier("settings.sheet")
                 Spacer()
@@ -69,25 +69,31 @@ struct SettingsView: View {
             Divider()
             ScrollView {
                 VStack(alignment: .leading, spacing: 16) {
-                    GroupBox {
-                        VStack(spacing: 12) {
-                            SettingRow(title: "Show Timestamps", infoKey: "info.show_timestamps") {
-                                Toggle("Show Timestamps", isOn: $viewModel.enableTimestamps).labelsHidden()
-                            }
-                            SettingRow(title: "Word Timestamps", infoKey: "info.word_timestamps") {
-                                Toggle("Word Timestamps", isOn: $viewModel.enableWordTimestamp).labelsHidden()
+                    SettingRow(title: "Show Timestamps", infoKey: "info.show_timestamps") {
+                        Toggle("Show Timestamps", isOn: $viewModel.enableTimestamps).labelsHidden()
+                    }
+                    Button {
+                        showDictionary = true
+                    } label: {
+                        Label("Correction Dictionary", systemImage: "character.book.closed")
+                    }
+                    .sheet(isPresented: $showDictionary) {
+                        CaptionDictionaryView(viewModel: viewModel, manageOnly: true)
+                    }
+
+                    Divider()
+
+                    DisclosureGroup(isExpanded: $showExpertOptions) {
+                        VStack(spacing: 16) {
+                            SettingRow(
+                                title: "Word Timestamps",
+                                infoKey: "info.word_timestamps"
+                            ) {
+                                Toggle("Word Timestamps", isOn: $viewModel.collectWordTimings).labelsHidden()
                             }
                             SettingRow(title: "Show Decoder Preview", infoKey: "info.show_decoder_preview") {
                                 Toggle("Show Decoder Preview", isOn: $viewModel.enableDecoderPreview).labelsHidden()
                             }
-                        }
-                        .padding(8)
-                    } label: {
-                        Label("format_and_preview", systemImage: "doc.text")
-                    }
-
-                    DisclosureGroup(isExpanded: $showExpertOptions) {
-                        VStack(spacing: 16) {
                             GroupBox {
                                 VStack(spacing: 12) {
                                     SettingRow(title: "Prompt Prefill", infoKey: "info.prompt_prefill") {
@@ -148,15 +154,6 @@ struct SettingsView: View {
                             .accessibilityIdentifier("settings.advancedDisclosure")
                     }
 
-                    Button {
-                        showDictionary = true
-                    } label: {
-                        Label("Correction Dictionary", systemImage: "character.book.closed")
-                    }
-                    .sheet(isPresented: $showDictionary) {
-                        CaptionDictionaryView(viewModel: viewModel, manageOnly: true)
-                    }
-
                     if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,
                        let build = Bundle.main.infoDictionary?["CFBundleVersion"] as? String {
                         Text("App Version: \(version) (\(build))")
@@ -164,11 +161,12 @@ struct SettingsView: View {
                             .foregroundStyle(.secondary)
                     }
                 }
-                .disabled(viewModel.isTranscriptionBusy || viewModel.isBatchTranscribing)
+                .disabled(viewModel.isTranscriptionBusy || viewModel.isBatchTranscribing ||
+                    viewModel.audioState.isTranscribing || viewModel.isSpeakerDiarizationBusy || viewModel.isExporting)
                 .padding(16)
             }
         }
-        .frame(width: 520, height: 560)
+        .frame(width: 520, height: showExpertOptions ? 560 : 240)
         .onAppear {
             viewModel.sampleLength = min(max(viewModel.sampleLength, 1), tokenLimit)
             viewModel.concurrentWorkerCount = min(max(viewModel.concurrentWorkerCount, 1), 8)

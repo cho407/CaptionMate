@@ -373,7 +373,7 @@ class ContentViewModel: ObservableObject {
     /// Export 진행 여부
     @Published var isExporting: Bool = false
     @Published private(set) var exportPreview: SubtitleExportPlan?
-    @Published var exportFrameRateInputIsInvalid = false
+    @Published private var exportDraft: SubtitleExportOptions?
     @Published var batchQueue: [BatchImportItem] = []
     @Published var currentBatchIndex: Int?
     @Published private(set) var batchProgress: BatchTranscriptionProgress?
@@ -397,7 +397,12 @@ class ContentViewModel: ObservableObject {
 
     // MARK: - AppStorage (사용자 설정, UserDefaults 기반)
 
+    let recommendedModel = WhisperKit.recommendedModels().default
     @AppStorage("selectedModel") var selectedModel: String = WhisperKit.recommendedModels().default
+    var supportsTranslation: Bool {
+        whisperKit?.modelVariant.isMultilingual == true &&
+            ModelCatalogService.supportsTranslation(currentLoadedModel)
+    }
     @AppStorage("selectedTask") var selectedTask: String = "transcribe"
     @AppStorage("selectedLanguage") var selectedLanguage: String = "english"
     @AppStorage("repoName") var repoName: String = "argmaxinc/whisperkit-coreml"
@@ -407,18 +412,21 @@ class ContentViewModel: ObservableObject {
         true
     @AppStorage("enableSpecialCharacters") var enableSpecialCharacters: Bool =
         false
+    // Word-level export is a presentation choice, not a request to run extra inference next time.
+    @AppStorage("collectWordTimings") var collectWordTimings: Bool = false
+    var needsWordAlignment: Bool { collectWordTimings || enableSpeakerDiarization }
     @AppStorage("enableWordTimestamp") var enableWordTimestamp: Bool = false {
         willSet { if newValue != enableWordTimestamp { objectWillChange.send() } }
     }
     @AppStorage("enableSpeakerDiarization") var enableSpeakerDiarization: Bool = false
-    @AppStorage("speakerDiarizationSpeakerCount") var speakerDiarizationSpeakerCount: Int = 0 {
-        didSet { scheduleProjectRecovery() }
+    // A headcount belongs to a recording. Opening a project restores its own override.
+    @Published var speakerDiarizationSpeakerCount = 0 {
+        didSet { if oldValue != speakerDiarizationSpeakerCount { scheduleProjectRecovery() } }
     }
     @AppStorage("temperatureStart") var temperatureStart: Double = 0.0
     @AppStorage("fallbackCount") var fallbackCount: Double = 5.0
     @AppStorage("sampleLength") var sampleLength: Int = 224
-    @AppStorage("concurrentWorkerCount") var concurrentWorkerCount: Double =
-        4.0
+    @AppStorage("concurrentWorkerCount") var concurrentWorkerCount: Double = ContentViewModel.recommendedWorkers
     @AppStorage("chunkingStrategy") var chunkingStrategy: ChunkingStrategy =
         .vad
 
@@ -426,7 +434,7 @@ class ContentViewModel: ObservableObject {
     @AppStorage("enableDecoderPreview") var enableDecoderPreview: Bool = true
 
     // Export 전용 설정
-    // AppStorage in an ObservableObject does not publish changes to the review sheet itself.
+    // The save panel commits changes to these defaults only after the writer succeeds.
     @AppStorage("selectedExportFileType") var selectedExportFileType: SubtitleFileType = .srt {
         willSet { if newValue != selectedExportFileType { objectWillChange.send() } }
     }
@@ -492,8 +500,31 @@ class ContentViewModel: ObservableObject {
     }
 
     var hasUnsavedProjectChanges: Bool {
-        guard let currentProjectSnapshot = makeCurrentProjectSnapshot() else { return false }
-        return currentProjectSnapshot != lastSavedProjectSnapshot
+        guard canSaveCurrentProject else { return false }
+        guard let saved = lastSavedProjectSnapshot else { return true }
+        // Stop at the first edit without building a recovery document on each keystroke.
+        let sidecar = saved.sidecar
+        let cues = transcriptionState.confirmedSegments
+        let assignments = transcriptionState.speakerAssignments
+        guard cues.count == sidecar.segments.count,
+              transcriptionState.speakerNames.count == sidecar.speakerNames.count,
+              sidecar.version == CaptionMateSidecar.currentVersion,
+              sidecar.audioFileName == projectMediaName,
+              sidecar.language == (transcriptionResult?.language ?? selectedLanguage),
+              sidecar.exportSettings == .init(
+                  selectedExportPreset: selectedExportPreset.rawValue, frameRate: frameRate,
+                  includeSpeakerLabelsInExport: includeSpeakerLabelsInExport,
+                  speakerDiarizationSpeakerCount: speakerDiarizationSpeakerCount
+              ),
+              saved.sourceAudioPath == (audioState.sourceAudioURL ?? audioState.importedAudioURL)?.path,
+              saved.sourceAudioBookmarkData == audioState.sourceAudioBookmarkData else { return true }
+        for (id, name) in transcriptionState.speakerNames where sidecar.speakerNames[String(id)] != name {
+            return true
+        }
+        for index in cues.indices {
+            if sidecar.segments[index] != .init(cues[index], at: index, assignments: assignments) { return true }
+        }
+        return sidecar.speakerAnalysis != transcriptionState.speakerAnalysis
     }
 
     var canSaveCurrentProject: Bool {
@@ -660,6 +691,9 @@ class ContentViewModel: ObservableObject {
         }
 #endif
 
+        if UserDefaults.standard.object(forKey: "collectWordTimings") == nil {
+            collectWordTimings = enableWordTimestamp
+        }
         AppLanguageResolver.clearLegacyAppleLanguagesOverride()
 
         // 첫 실행 시에만 시스템 언어로 설정
@@ -819,12 +853,8 @@ class ContentViewModel: ObservableObject {
 
     func prepareRecommendedModelFromGuide() {
         guard canChangeModel else { return }
-        let recommendedModel = WhisperKit.recommendedModels().default
         pendingModelLoadAfterDownload = recommendedModel
         dismissFirstRunGuide()
-        if enableSpeakerDiarization {
-            prepareDefaultSpeakerDiarizationModelIfNeeded()
-        }
 
         if modelManagementState.localModels.contains(recommendedModel) {
             loadPendingModelIfReady()
@@ -1264,25 +1294,21 @@ class ContentViewModel: ObservableObject {
         startWaveformProcessing(for: playbackURL)
     }
 
-    private func makeCurrentProjectSidecar() -> CaptionMateSidecar? {
-        guard canSaveCurrentProject else { return nil }
+    private var projectMediaName: String {
+        audioState.audioFileName.isEmpty ? "Untitled Project" : audioState.audioFileName
+    }
 
-        let language = transcriptionResult?.language ?? selectedLanguage
-        let timings = transcriptionResult?.timings ?? TranscriptionTimings()
-        let result = TranscriptionResult(
-            text: transcriptionState.confirmedSegments.map(\.text).joined(separator: " "),
-            segments: transcriptionState.confirmedSegments,
-            language: language,
-            timings: timings
-        )
+    private func makeCurrentProjectSidecar(exportOptions: SubtitleExportOptions? = nil) -> CaptionMateSidecar? {
+        guard canSaveCurrentProject else { return nil }
         return CaptionMateSidecar(
-            result: result,
-            audioFileName: audioState.audioFileName.isEmpty ? "Untitled Project" : audioState.audioFileName,
+            segments: transcriptionState.confirmedSegments,
+            language: transcriptionResult?.language ?? selectedLanguage,
+            audioFileName: projectMediaName,
             speakerAssignments: transcriptionState.speakerAssignments,
             speakerNames: transcriptionState.speakerNames,
-            selectedExportPreset: selectedExportPreset,
-            frameRate: frameRate,
-            includeSpeakerLabelsInExport: includeSpeakerLabelsInExport,
+            selectedExportPreset: exportOptions?.preset ?? selectedExportPreset,
+            frameRate: exportOptions?.frameRate ?? frameRate,
+            includeSpeakerLabelsInExport: exportOptions?.includeLabels ?? includeSpeakerLabelsInExport,
             speakerDiarizationSpeakerCount: speakerDiarizationSpeakerCount,
             speakerAnalysis: transcriptionState.speakerAnalysis
         )
@@ -1323,20 +1349,22 @@ class ContentViewModel: ObservableObject {
         return "\(baseName) Copy"
     }
 
-    func applyRecommendedPerformanceSettings(showMessage: Bool = true) {
-        let activeCores = max(1, ProcessInfo.processInfo.activeProcessorCount)
-        let memoryGB = Double(ProcessInfo.processInfo.physicalMemory) / 1_073_741_824
-        let memoryAdjustedLimit = memoryGB >= 32 ? 8 : (memoryGB >= 16 ? 6 : 4)
-        let recommendedWorkers = min(max(2, activeCores / 2), memoryAdjustedLimit)
+    nonisolated private static let recommendedWorkers: Double = {
+        let activeCores = ProcessInfo.processInfo.activeProcessorCount
+        let memoryGB = ProcessInfo.processInfo.physicalMemory / 1_073_741_824
+        let limit = memoryGB >= 32 ? 8 : (memoryGB >= 16 ? 6 : 4)
+        return Double(min(max(2, activeCores / 2), limit))
+    }()
 
-        concurrentWorkerCount = Double(recommendedWorkers)
+    func applyRecommendedPerformanceSettings(showMessage: Bool = true) {
+        concurrentWorkerCount = Self.recommendedWorkers
         chunkingStrategy = .vad
 
         guard showMessage else { return }
         showUserMessage(
             .success,
             title: "Performance Tuned",
-            detail: "\(recommendedWorkers) workers · VAD chunking"
+            detail: "\(Int(Self.recommendedWorkers)) workers · VAD chunking"
         )
     }
 
@@ -1588,6 +1616,7 @@ class ContentViewModel: ObservableObject {
         projectLibraryState.lastSavedAt = nil
         lastSavedProjectSnapshot = nil
         transcriptionResult = nil
+        speakerDiarizationSpeakerCount = 0
     }
 
     private func cancelActiveTranscriptionTask() {
@@ -1904,12 +1933,7 @@ class ContentViewModel: ObservableObject {
 
             // 2. WhisperKit 인스턴스 생성
             do {
-                let config = WhisperKitConfig(computeOptions: computeOptions,
-                                              verbose: true,
-                                              logLevel: .debug,
-                                              prewarm: false,
-                                              load: false,
-                                              download: false)
+                let config = WhisperTranscriptionService.configuration(compute: computeOptions)
                 let initializedKit = try await WhisperKit(config)
                 guard !Task.isCancelled,
                       self.activeModelLoadTaskID == taskID else {
@@ -2035,7 +2059,7 @@ class ContentViewModel: ObservableObject {
 
                 // 모델 로드 시도
                 do {
-                    try await whisperKit.loadModels()
+                    try await WhisperTranscriptionService.load(whisperKit)
                     guard !Task.isCancelled,
                           self.activeModelLoadTaskID == taskID else {
                         await whisperKit.unloadModels()
@@ -2068,7 +2092,7 @@ class ContentViewModel: ObservableObject {
                         // 한 번 더 시도
                         do {
                             try await Task.sleep(nanoseconds: 500_000_000) // 500ms 대기
-                            try await whisperKit.loadModels()
+                            try await WhisperTranscriptionService.load(whisperKit)
                             guard !Task.isCancelled,
                                   self.activeModelLoadTaskID == taskID else {
                                 await whisperKit.unloadModels()
@@ -2132,6 +2156,7 @@ class ContentViewModel: ObservableObject {
         modelManagementState.availableLanguages = Constants.languages.map(\.key).sorted()
         modelManagementState.modelState = modelState
         currentLoadedModel = model
+        if selectedTask == "translate", !supportsTranslation { selectedTask = "transcribe" }
         modelManagementState.hasModelLoadError = false
         modelManagementState.modelLoadError = nil
         showUserMessage(
@@ -2943,13 +2968,19 @@ class ContentViewModel: ObservableObject {
 
     // MARK: - 파일 선택 및 처리
 
-    func importSubtitles(from url: URL) async {
-        guard canChangeModel, !isExporting else { return }
-        let operationID = beginAudioImportOperation()
+    var canImportFiles: Bool {
+        !uiState.isFilePickerPresented && !isBatchTranscribing && !audioState.isTranscribing &&
+            !isTranscriptionBusy && !isSpeakerDiarizationBusy && !isExporting
+    }
+
+    func importSubtitles(from url: URL, operationID requestedID: UUID? = nil) async {
+        let operationID = requestedID ?? beginAudioImportOperation()
+        guard activeAudioImportID == operationID else { return }
         defer { if activeAudioImportID == operationID { cancelAudioImport() } }
+        guard canImportFiles, Self.isLocalFile(url) else { return }
         do {
             let cues = try await CancellableAudioWork.run { try SubtitleImport.read(url) }
-            guard activeAudioImportID == operationID, canChangeModel, !isExporting else { return }
+            guard activeAudioImportID == operationID, canImportFiles, !Task.isCancelled else { return }
             guard makeCurrentProjectSnapshot() == audioImportSnapshot else {
                 showUserMessage(.warning, title: "Import Failed",
                                 detail: "The transcript changed during import. Your current work was kept.")
@@ -2975,27 +3006,62 @@ class ContentViewModel: ObservableObject {
         }
     }
 
-    /// 파일 선택
     func selectFile() {
-        guard !isBatchTranscribing else { return }
-        uiState.isFilePickerPresented = true
+        selectFile(subtitlesOnly: false)
     }
 
-    /// 파일 선택 결과 처리 (파일 임포트 후 URL 저장 및 전사 호출)
-    func handleFilePicker(result: Result<[URL], Error>) {
-        guard !isBatchTranscribing else { return }
-        switch result {
-        case let .success(urls):
-            guard !urls.isEmpty, confirmDiscardingUnsavedChanges() else { return }
-            importSelectedFiles(urls)
-        case let .failure(error):
-            guard (error as? CocoaError)?.code != .userCancelled else { return }
-            showUserMessage(.error, title: "Import Failed", detail: error.localizedDescription)
+    func selectFile(subtitlesOnly: Bool) {
+        guard let window = NSApp.mainWindow, window.attachedSheet == nil else { return }
+        presentImportPanel(on: window, subtitlesOnly: subtitlesOnly)
+    }
+
+    func presentImportPanel(on window: NSWindow, subtitlesOnly: Bool) {
+        guard canImportFiles else { return }
+        uiState.isFilePickerPresented = true
+        Task { @MainActor in
+            await window.waitForSheetDismissal()
+            let urls = window.isVisible ? await chooseFiles(on: window, subtitlesOnly: subtitlesOnly) : []
+            uiState.isFilePickerPresented = false
+            if !urls.isEmpty { importSelectedFiles(urls) }
         }
     }
 
-    private func importSelectedFiles(_ urls: [URL]) {
-        guard let first = urls.first else { return }
+    private func chooseFiles(on window: NSWindow, subtitlesOnly: Bool) async -> [URL] {
+        let panel = NSOpenPanel()
+        let subtitles = [SubtitleFileType.srt.utType, SubtitleFileType.vtt.utType]
+        panel.allowedContentTypes = subtitlesOnly ? subtitles : [.audio, .movie] + subtitles
+        panel.allowsMultipleSelection = !subtitlesOnly
+        return await panel.beginSheetModal(for: window) == .OK ? panel.urls : []
+    }
+
+    private nonisolated static func isLocalFile(_ url: URL) -> Bool {
+        let host = url.host(percentEncoded: false) ?? ""
+        return url.isFileURL && (host.isEmpty || host == "localhost")
+    }
+
+    func importSelectedFiles(_ urls: [URL]) {
+        guard canImportFiles, let first = urls.first else { return }
+        guard urls.allSatisfy(Self.isLocalFile) else {
+            showUserMessage(.error, title: "Import Failed", detail: "Choose a file on your Mac.")
+            return
+        }
+        let hasSubtitles = urls.contains { url in
+            let ext = url.pathExtension.lowercased()
+            return ext == "srt" || ext == "vtt"
+        }
+        if hasSubtitles {
+            guard urls.count == 1 else {
+                showUserMessage(.error, title: "Import Failed",
+                                detail: "Open one subtitle file at a time, separately from audio or video.")
+                return
+            }
+            let operationID = beginAudioImportOperation()
+            Task { [weak self] in
+                await self?.importSubtitles(from: first, operationID: operationID)
+            }
+            return
+        }
+        guard confirmDiscardingUnsavedChanges() else { return }
         let isBatch = urls.count > 1
         if isBatch {
             setBatchQueue(urls, needsSecurityScopedAccess: true)
@@ -3686,25 +3752,37 @@ class ContentViewModel: ObservableObject {
         refreshSubtitleQualityIssues()
     }
 
-    func updateTranscriptionSegmentText(at index: Int, text: String) {
+    func updateTranscriptionSegmentText(at index: Int, text: String, continuingComposition: Bool = false) {
         guard transcriptionState.confirmedSegments.indices.contains(index) else { return }
-        guard transcriptionState.confirmedSegments[index].text != text else { return }
+        var cue = transcriptionState.confirmedSegments[index]
+        guard cue.text != text else { return }
+        cue.text = text
+        cue.words = nil
+        replaceSubtitleText(at: index, with: cue, recordUndo: !continuingComposition)
+    }
 
-        transcriptionState.confirmedSegments[index].text = text
-        transcriptionState.confirmedSegments[index].words = nil
-
-        guard let result = transcriptionResult,
-              result.segments.indices.contains(index) else { return }
-
-        result.segments[index].text = text
-        result.segments[index].words = nil
+    private func replaceSubtitleText(at index: Int, with cue: TranscriptionSegment, recordUndo: Bool = true) {
+        guard transcriptionState.confirmedSegments.indices.contains(index) else { return }
+        // Unlike a structural edit, typing only needs the previous cue (including its word timings).
+        if recordUndo, let subtitleUndoManager {
+            let previous = transcriptionState.confirmedSegments[index]
+            subtitleUndoManager.registerUndo(withTarget: self) { target in
+                target.replaceSubtitleText(at: index, with: previous)
+                target.uiState.focusedSubtitleSegmentIndex = index
+                target.transcriptionResult?.text = target.transcriptionState.confirmedSegments.lazy
+                    .map(\.text).joined(separator: " ")
+            }
+        }
+        transcriptionState.confirmedSegments[index] = cue
+        transcriptionResult?.segments = transcriptionState.confirmedSegments
         refreshSubtitleQualityIssues()
     }
 
-    func beginSubtitleEditing() {
-        guard !transcriptionState.confirmedSegments.isEmpty else { return }
-        uiState.isSubtitleEditing = true
-        uiState.focusedSubtitleSegmentIndex = nil
+    func beginSubtitleEditing(at index: Int? = nil) {
+        guard !audioState.isTranscribing, !transcriptionState.confirmedSegments.isEmpty else { return }
+        if let index, !transcriptionState.confirmedSegments.indices.contains(index) { return }
+        if !uiState.isSubtitleEditing { uiState.isSubtitleEditing = true }
+        uiState.focusedSubtitleSegmentIndex = index
     }
 
     func applySubtitleEdits() {
@@ -3713,7 +3791,6 @@ class ContentViewModel: ObservableObject {
             .joined(separator: " ")
         refreshSubtitleQualityIssues()
         uiState.isSubtitleEditing = false
-        uiState.focusedSubtitleSegmentIndex = nil
     }
 
     @discardableResult
@@ -3796,7 +3873,8 @@ class ContentViewModel: ObservableObject {
     }
 
     func openSubtitleReview(forExport: Bool = false, filter: SubtitleIssueFilter = .all) {
-        guard !isBatchTranscribing else { return }
+        guard !isBatchTranscribing, !isExporting, !forExport || canExportTranscription else { return }
+        if forExport { exportDraft = storedExportOptions }
         refreshSubtitleQualityIssues()
         uiState.subtitleIssueFilter = filter
         uiState.subtitleReviewIsForExport = forExport
@@ -4501,11 +4579,11 @@ class ContentViewModel: ObservableObject {
             selectedLanguage,
             default: Constants.defaultLanguageCode
         ]
-        let task: DecodingTask = selectedTask == "transcribe" ? .transcribe : .translate
+        let task: DecodingTask = selectedTask == "translate" && supportsTranslation ? .translate : .transcribe
         let seekClip: [Float] = [transcriptionState.lastConfirmedSegmentEndSeconds]
 
         let options = DecodingOptions(
-            verbose: true,
+            verbose: false,
             task: task,
             language: isAutoLanguageEnable ? nil : languageCode,
             temperature: Float(temperatureStart),
@@ -4515,7 +4593,7 @@ class ContentViewModel: ObservableObject {
             detectLanguage: isAutoLanguageEnable,
             skipSpecialTokens: !enableSpecialCharacters,
             withoutTimestamps: false,
-            wordTimestamps: enableWordTimestamp || enableSpeakerDiarization,
+            wordTimestamps: needsWordAlignment,
             clipTimestamps: seekClip,
             concurrentWorkerCount: min(max(Int(concurrentWorkerCount), 1), 8),
             chunkingStrategy: chunkingStrategy
@@ -4527,7 +4605,9 @@ class ContentViewModel: ObservableObject {
             options: options,
             callback: decodingCallback
         )
-        return TranscriptionUtilities.mergeTranscriptionResults(transcriptionResults)
+        let result = TranscriptionUtilities.mergeTranscriptionResults(transcriptionResults)
+        WhisperTranscriptionService.trimPadding(in: result, sampleCount: samples.count)
+        return result
     }
 
     private func makeDecodingCallback() -> TranscriptionCallback {
@@ -5004,20 +5084,44 @@ class ContentViewModel: ObservableObject {
 
     // MARK: - Export Service 호출
 
+    var canExportTranscription: Bool {
+        transcriptionResult != nil && !transcriptionState.confirmedSegments.isEmpty &&
+            !isExporting && !audioState.isTranscribing && !isBatchTranscribing &&
+            !isSpeakerDiarizationBusy && !transcriptionState.speakerDiarization.isRunning
+    }
+
+    private var storedExportOptions: SubtitleExportOptions {
+        SubtitleExportOptions(
+            format: selectedExportFileType, preset: selectedExportPreset, frameRate: frameRate,
+            includeLabels: includeSpeakerLabelsInExport, wordOutput: enableWordTimestamp,
+            revealInFinder: revealExportInFinder
+        )
+    }
+
+    var exportOptions: SubtitleExportOptions {
+        get { exportDraft ?? storedExportOptions }
+        set { exportDraft = newValue }
+    }
+
+    private func rememberExportOptions(_ options: SubtitleExportOptions) {
+        if selectedExportFileType != options.format { selectedExportFileType = options.format }
+        if selectedExportPreset != options.preset { selectedExportPreset = options.preset }
+        if frameRate != options.frameRate { frameRate = options.frameRate }
+        if includeSpeakerLabelsInExport != options.includeLabels { includeSpeakerLabelsInExport = options.includeLabels }
+        if enableWordTimestamp != options.wordOutput { enableWordTimestamp = options.wordOutput }
+        if revealExportInFinder != options.revealInFinder { revealExportInFinder = options.revealInFinder }
+    }
+
     var exportRequest: SubtitleExportRequest {
-        SubtitleExportRequest(
+        let options = exportOptions
+        return SubtitleExportRequest(
             segments: transcriptionState.confirmedSegments,
             assignments: transcriptionState.speakerAssignments,
             speakerNames: transcriptionState.speakerNames,
             documentIssues: uiState.subtitleQualityIssues,
-            format: selectedExportFileType, preset: selectedExportPreset,
-            includeLabels: includeSpeakerLabelsInExport, wordOutput: enableWordTimestamp
+            format: options.format, preset: options.preset,
+            includeLabels: options.includeLabels, wordOutput: options.wordOutput
         )
-    }
-
-    var exportFrameRateIsValid: Bool {
-        selectedExportFileType != .fcpxml ||
-            (!exportFrameRateInputIsInvalid && WriteFCPXML.accepts(frameRate: frameRate))
     }
 
     var currentExportPreview: SubtitleExportPlan? {
@@ -5031,13 +5135,8 @@ class ContentViewModel: ObservableObject {
 
     var exportPreviewBlocksExport: Bool {
         guard let preview = currentExportPreview else { return true }
-        return preview.hasInvalidTiming || preview.cues.isEmpty || !exportFrameRateIsValid ||
-            transcriptionResult == nil || isExporting || audioState.isTranscribing
-    }
-
-    var exportPreviewHasWarnings: Bool {
-        guard let preview = currentExportPreview else { return false }
-        return !preview.overflowCues.isEmpty || !preview.fallbackCues.isEmpty
+        return preview.hasBlockingIssues || preview.cues.isEmpty || !exportOptions.frameRateIsValid ||
+            !canExportTranscription
     }
 
     func prepareExportPreview(for request: SubtitleExportRequest) async {
@@ -5049,53 +5148,65 @@ class ContentViewModel: ObservableObject {
 
     func clearExportPreview() {
         exportPreview = nil
-        exportFrameRateInputIsInvalid = false
+        exportDraft = nil
     }
 
     func exportTranscription(
-        skipQualityReview: Bool = false,
+        skipQualityReview: Bool = true,
         exporter: ((TranscriptionResult, String, Double) async -> ExportOutcome)? = nil
     ) async {
-        guard !isExporting, !audioState.isTranscribing, !isBatchTranscribing else { return }
-        guard exportFrameRateIsValid else {
-            showUserMessage(.warning, title: "Frame rate must be between 1 and 240.")
-            return
-        }
-        guard !transcriptionState.speakerDiarization.isRunning else {
+        guard !Task.isCancelled, !isExporting, !audioState.isTranscribing, !isBatchTranscribing else { return }
+        guard !isSpeakerDiarizationBusy, !transcriptionState.speakerDiarization.isRunning else {
             showUserMessage(.info, title: "Analyzing Speakers")
             return
         }
-        guard let result = transcriptionResult else {
-            print("No transcription result available.")
+        guard let result = transcriptionResult, !transcriptionState.confirmedSegments.isEmpty else {
             showUserMessage(.warning, title: "Nothing to Export")
             return
         }
-
-        refreshSubtitleQualityIssues()
-        isExporting = true
-        defer { isExporting = false }
-
-        let request = exportRequest
-        let output: SubtitleExportPlan
-        if let exportPreview, exportPreview.request == request {
-            output = exportPreview
-        } else {
-            // Direct exports and a just-dismissed sheet use the same preparation as the preview.
-            guard let prepared = await request.prepare(), !Task.isCancelled,
-                  result === transcriptionResult, request == exportRequest,
-                  exportFrameRateIsValid, !audioState.isTranscribing,
-                  !transcriptionState.speakerDiarization.isRunning else { return }
-            output = prepared
+        guard skipQualityReview else {
+            openSubtitleReview(forExport: true)
+            return
         }
 
-        let hasBlockingIssues = output.hasInvalidTiming || output.reviewIssues.contains { $0.severity == .error }
-        if hasBlockingIssues || (!skipQualityReview && (!output.reviewIssues.isEmpty || !output.fallbackCues.isEmpty)) {
-            uiState.subtitleReviewIsForExport = true
-            uiState.showSubtitleReview = true
-            showUserMessage(
-                hasBlockingIssues ? .error : .warning,
-                title: hasBlockingIssues ? "Fix Required Before Export" : "Review Subtitles Before Export"
-            )
+        isExporting = true
+        defer {
+            clearExportPreview()
+            isExporting = false
+        }
+
+        let name = audioState.audioFileName
+        let write: (TranscriptionResult, String, Double) async -> ExportOutcome
+        if let exporter {
+            write = exporter
+        } else {
+            if exportDraft == nil { exportDraft = storedExportOptions }
+            guard let url = await SubtitleSavePanel(viewModel: self).destination(defaultFileName: name) else { return }
+            let options = exportOptions
+            write = { snapshot, _, _ in
+                await ExportService.exportTranscriptionResult(result: snapshot, to: url, options: options)
+            }
+        }
+
+        let options = exportOptions
+        guard options.frameRateIsValid else {
+            showUserMessage(.warning, title: "Frame rate must be between 1 and 240.")
+            return
+        }
+        let request = exportRequest
+        let output: SubtitleExportPlan
+        if let preview = currentExportPreview {
+            output = preview
+        } else {
+            guard let prepared = await request.prepare() else { return }
+            output = prepared
+        }
+        guard !Task.isCancelled, result === transcriptionResult, request == exportRequest,
+              !audioState.isTranscribing, !isBatchTranscribing, !isSpeakerDiarizationBusy,
+              !transcriptionState.speakerDiarization.isRunning else { return }
+        guard !output.hasBlockingIssues else {
+            showUserMessage(.error, title: "Fix Required Before Export",
+                            detail: "Adjust the subtitle timing before export.", autoDismissAfter: nil)
             return
         }
         guard !output.segments.isEmpty else {
@@ -5108,36 +5219,31 @@ class ContentViewModel: ObservableObject {
             segments: output.segments, language: result.language,
             timings: result.timings, seekTime: result.seekTime
         )
-        // The exporter can suspend while the user opens or edits another document.
-        let sidecar = makeCurrentProjectSidecar()
-        let outcome: ExportOutcome
-        if let exporter {
-            outcome = await exporter(exportResult, audioState.audioFileName, frameRate)
-        } else {
-            outcome = await ExportService.exportTranscriptionResult(
-                result: exportResult, defaultFileName: audioState.audioFileName,
-                frameRate: frameRate, fileType: request.format, revealInFinder: revealExportInFinder
-            )
-        }
-
-        switch outcome {
+        // A suspended writer must not capture a later document or its export preferences.
+        let sidecar = makeCurrentProjectSidecar(exportOptions: options)
+        switch await write(exportResult, name, options.frameRate) {
         case let .success(path):
+            let exportURL = ExportService.outputURL(for: path)
+            if exporter == nil {
+                if result === transcriptionResult { rememberExportOptions(options) }
+                if options.revealInFinder { NSWorkspace.shared.activateFileViewerSelecting([exportURL]) }
+            }
             do {
-                let exportURL = ExportService.outputURL(for: path)
-                let sidecarURL = try sidecar.map {
-                    try CaptionMateSidecarService.write($0, nextToMediaURL: exportURL)
+                var detail = exportURL.path
+                if let sidecar {
+                    let url = try await ExportService.writeRecovery(sidecar, nextTo: exportURL)
+                    detail += "\n\(url.lastPathComponent)"
                 }
-                let detail = sidecarURL.map { "\(path)\nSidecar: \($0.path)" } ?? path
                 showUserMessage(.success, title: "Export Complete", detail: detail)
             } catch {
                 showUserMessage(
                     .warning,
                     title: "Export Complete, Sidecar Failed",
-                    detail: error.localizedDescription
+                    detail: error.localizedDescription, autoDismissAfter: nil
                 )
             }
         case .cancelled:
-            showUserMessage(.info, title: "Export Cancelled")
+            return
         case let .failure(error):
             showUserMessage(.error, title: "Export Failed", detail: error.localizedDescription)
         }
@@ -5148,7 +5254,7 @@ class ContentViewModel: ObservableObject {
     /// Start loading every provider during the drop; their callbacks may arrive in any order.
     func handleDroppedFiles(providers: [NSItemProvider]) {
         uiState.isTargeted = false
-        guard !isBatchTranscribing, !providers.isEmpty, confirmDiscardingUnsavedChanges() else { return }
+        guard canImportFiles, !providers.isEmpty else { return }
         let operationID = beginAudioImportOperation()
         pendingDrop = (Array(repeating: nil, count: providers.count), [], providers.count)
         for (index, provider) in providers.enumerated() {
@@ -5157,10 +5263,9 @@ class ContentViewModel: ObservableObject {
                 let url = data.flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
                 Task { @MainActor [weak self] in
                     guard let self, self.activeAudioImportID == operationID else { return }
-                    guard let url, url.isFileURL else {
+                    guard let url else {
                         self.cancelAudioImport()
-                        self.showUserMessage(.error, title: "Import Failed",
-                                             detail: MediaImportError.unreadableFile.localizedDescription)
+                        self.showUserMessage(.error, title: "Import Failed", detail: "Choose a file on your Mac.")
                         return
                     }
                     self.pendingDrop?.urls[index] = url
@@ -5173,6 +5278,7 @@ class ContentViewModel: ObservableObject {
                                              detail: "The transcript changed during import. Your current work was kept.")
                         return
                     }
+                    self.cancelAudioImport()
                     self.importSelectedFiles(drop.urls.compactMap { $0 })
                 }
             }

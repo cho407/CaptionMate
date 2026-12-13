@@ -144,12 +144,20 @@ struct QuickFixTests {
         model.transcriptionState.speakerAssignments = [.init(speakerID: 7)]
         #expect(model.applySubtitleQualityQuickFixes(all) == 0)
         #expect(model.speakerAssignment(forSegmentAt: 0)?.speakerID == 7)
+        #expect(!manager.canUndo)
         let changed = model.previewSubtitleQuickFixes(scope: .all)
+        manager.groupsByEvent = false
+        manager.beginUndoGrouping()
         model.updateTranscriptionSegmentText(at: 0, text: "New content")
+        manager.endUndoGrouping()
         #expect(model.applySubtitleQualityQuickFixes(changed) == 0)
         #expect(model.transcriptionResult?.segments.first?.text == "New content")
         #expect(model.transcriptionResult?.segments.first?.end == 0)
+        manager.undo()
+        #expect(model.transcriptionResult?.segments == original)
         #expect(!manager.canUndo)
+        manager.redo()
+        manager.groupsByEvent = true
         let fresh = model.previewSubtitleQuickFixes(scope: .all)
         #expect(model.applySubtitleQualityQuickFixes(fresh) == 1)
         #expect(model.applySubtitleQualityQuickFixes(fresh) == 0)

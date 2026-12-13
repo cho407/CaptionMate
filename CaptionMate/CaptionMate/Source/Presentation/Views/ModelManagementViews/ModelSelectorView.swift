@@ -27,7 +27,6 @@ import WhisperKit
 struct ModelSelectorView: View {
     @ObservedObject var viewModel: ContentViewModel
     @ObservedObject var modelState: ModelManagementState
-    @Environment(\.colorScheme) private var colorScheme
     @State private var didCheckStartupModels = false
 
     init(viewModel: ContentViewModel) {
@@ -63,36 +62,9 @@ struct ModelSelectorView: View {
                     .accessibilityIdentifier("modelSelector.status")
             }
 
-            Menu {
-                ForEach(modelState.availableModels, id: \.self) { model in
-                    let isLocal = modelState.localModels.contains(model)
-                    let isSelected = model == viewModel.selectedModel && modelState.hasVisibleModelSelection(for: model)
-                    Button {
-                        viewModel.selectModel(model)
-                    } label: {
-                        Label {
-                            Text(verbatim: modelState.displayName(for: model))
-                        } icon: {
-                            Image(systemName: isLocal ? (isSelected ? "checkmark" : "internaldrive") : "arrow.down.circle")
-                                .foregroundStyle(isSelected ? Color.accentColor : Color.modelSelectorText(for: colorScheme))
-                        }
-                    }
-                    .disabled(modelState.isDownloading(model: model) || modelState.isQueued(model: model))
-                }
-            } label: {
-                Group {
-                    if modelState.hasVisibleModelSelection(for: viewModel.selectedModel) {
-                        Text(verbatim: modelState.displayName(for: viewModel.selectedModel))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                    } else {
-                        Text("Select model")
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-            }
-            .disabled(!viewModel.canChangeModel || modelState.availableModels.isEmpty)
-            .accessibilityIdentifier("modelSelector.selectedModel")
+            TranscriptionQualityPicker(viewModel: viewModel)
+                .disabled(!viewModel.canChangeModel || viewModel.isExporting || modelState.availableModels.isEmpty)
+                .accessibilityIdentifier("modelSelector.selectedModel")
 
             if modelState.modelState == .unloaded, modelState.hasModelLoadError,
                let error = modelState.modelLoadError {

@@ -45,6 +45,60 @@ private final class SyntheticBatchModel: ContentViewModel {
 @MainActor
 @Suite(.serialized)
 struct BatchTests {
+    @Test("Clip decoder padding before diarization or saving; keep text, not invented word times")
+    func boundedTranscription() throws {
+        let words = [
+            WordTiming(word: "one", tokens: [1], start: 59, end: 59.4, probability: 1),
+            WordTiming(word: " two", tokens: [2], start: 59.4, end: 60.04, probability: 1),
+            WordTiming(word: " three", tokens: [3], start: 60.04, end: 60.62, probability: 1),
+        ]
+        let original = [
+            TranscriptionSegment(start: 59, end: 60.62, text: "one two three", words: words),
+            TranscriptionSegment(start: 60, end: 60.8, text: "padding"),
+        ]
+        let result = TranscriptionResult(text: "one two three padding", segments: original,
+                                         language: "en", timings: .init())
+        WhisperTranscriptionService.trimPadding(in: result, sampleCount: 960_000)
+        #expect(result.text == "one two three")
+        #expect(result.segments.count == 1)
+        let last = try #require(result.segments.last)
+        #expect(last.end == 60)
+        #expect(last.text == "one two three")
+        #expect(last.words?.map(\.word) == ["one", " two"])
+        #expect(last.words?.last?.end == 60)
+        #expect(original[0].end == 60.62)
+    }
+
+    @Test("Translation presets omit English-only and OpenAI Turbo, not full-depth Argmax variants")
+    func compatibleModels() {
+        let turbo = "openai_whisper-large-v3-v20240930_626MB"
+        let full = "openai_whisper-large-v3"
+        let available = [turbo, full, "openai_whisper-base.en", "openai_whisper-small"]
+        let translation = ModelCatalogService.qualityChoices(available: available, recommended: turbo, translating: true)
+        #expect(translation.map(\.model) == ["openai_whisper-small", full])
+        #expect(ModelCatalogService.supportsTranslation("openai_whisper-large-v3_turbo"))
+        let recognition = ModelCatalogService.qualityChoices(available: available, recommended: turbo, translating: false)
+        #expect(recognition.map(\.model) == [turbo, full])
+    }
+
+    @Test("Changing export granularity never changes the next recognition pass")
+    func wordExportIsIndependent() {
+        let model = ContentViewModel()
+        let old = (model.collectWordTimings, model.enableWordTimestamp, model.enableSpeakerDiarization)
+        defer {
+            model.collectWordTimings = old.0
+            model.enableWordTimestamp = old.1
+            model.enableSpeakerDiarization = old.2
+        }
+        model.collectWordTimings = false
+        model.enableSpeakerDiarization = false
+        model.enableWordTimestamp = true
+        #expect(!model.needsWordAlignment)
+        model.enableWordTimestamp = false
+        model.enableSpeakerDiarization = true
+        #expect(model.needsWordAlignment)
+    }
+
     private func withQueue(
         analyze: ContentViewModel.SpeakerAnalyzer? = nil,
         _ body: (SyntheticBatchModel, CaptionMateProjectStore, [URL]) async throws -> Void

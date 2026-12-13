@@ -36,67 +36,12 @@ struct ComputeUnitsView: View {
 
     var body: some View {
         DisclosureGroup(isExpanded: $viewModel.uiState.showComputeUnits) {
-            VStack(alignment: .leading) {
-                HStack {
-                    Image(systemName: "circle.fill")
-                        .foregroundStyle((viewModel.whisperKit?.audioEncoder as? WhisperMLModel)?
-                            .modelState == .loaded ? .green :
-                            (viewModel.modelManagementState
-                                .modelState == .unloaded ? .red : .yellow))
-                        .symbolEffect(
-                            .variableColor,
-                            isActive: viewModel.modelManagementState
-                                .modelState != .loaded && viewModel
-                                .modelManagementState.modelState != .unloaded
-                        )
-                    Text("Audio Encoder")
-                        .lineLimit(1)
-                        .help("Audio Encoder")
-                    Spacer()
-                    Picker("", selection: $viewModel.encoderComputeUnits) {
-                        Text("CPU").tag(MLComputeUnits.cpuOnly)
-                        Text("GPU").tag(MLComputeUnits.cpuAndGPU)
-                        Text("Neural Engine").tag(MLComputeUnits.cpuAndNeuralEngine)
-                    }
-                    .onChange(of: viewModel.encoderComputeUnits) { _, _ in
-                        viewModel.loadModel(viewModel.selectedModel)
-                    }
-                    .pickerStyle(MenuPickerStyle())
-                    .frame(width: 150)
-                    .accessibilityLabel(Text("Audio Encoder"))
-                    .disabled(!viewModel.canChangeModel)
-                }
-                HStack {
-                    Image(systemName: "circle.fill")
-                        .foregroundStyle((viewModel.whisperKit?.textDecoder as? WhisperMLModel)?
-                            .modelState == .loaded ? .green :
-                            (viewModel.modelManagementState
-                                .modelState == .unloaded ? .red : .yellow))
-                        .symbolEffect(
-                            .variableColor,
-                            isActive: viewModel.modelManagementState
-                                .modelState != .loaded && viewModel
-                                .modelManagementState.modelState != .unloaded
-                        )
-                    Text("Text Decoder")
-                        .lineLimit(1)
-                        .help("Text Decoder")
-                    Spacer()
-                    Picker("", selection: $viewModel.decoderComputeUnits) {
-                        Text("CPU").tag(MLComputeUnits.cpuOnly)
-                        Text("GPU").tag(MLComputeUnits.cpuAndGPU)
-                        Text("Neural Engine").tag(MLComputeUnits.cpuAndNeuralEngine)
-                    }
-                    .onChange(of: viewModel.decoderComputeUnits) { _, _ in
-                        viewModel.loadModel(viewModel.selectedModel)
-                    }
-                    .pickerStyle(MenuPickerStyle())
-                    .frame(width: 150)
-                    .accessibilityLabel(Text("Text Decoder"))
-                    .disabled(!viewModel.canChangeModel)
-                }
+            VStack(spacing: 12) {
+                computePicker("Audio Encoder", selection: $viewModel.encoderComputeUnits)
+                computePicker("Text Decoder", selection: $viewModel.decoderComputeUnits)
             }
-            .padding(.top)
+            .padding(.top, 12)
+            .disabled(!viewModel.canChangeModel)
         } label: {
             Button {
                 viewModel.uiState.showComputeUnits.toggle()
@@ -105,6 +50,31 @@ struct ComputeUnitsView: View {
                     .font(.headline)
             }
             .buttonStyle(.plain)
+        }
+    }
+
+    private func computePicker(_ label: LocalizedStringKey, selection: Binding<MLComputeUnits>) -> some View {
+        LabeledContent {
+            Picker(label, selection: Binding(
+                get: { selection.wrappedValue },
+                set: { units in
+                    guard viewModel.canChangeModel, selection.wrappedValue != units else { return }
+                    viewModel.objectWillChange.send()
+                    selection.wrappedValue = units
+                    if modelState.modelState == .loaded, modelState.localModels.contains(viewModel.selectedModel) {
+                        viewModel.loadModel(viewModel.selectedModel)
+                    }
+                }
+            )) {
+                Text("CPU").tag(MLComputeUnits.cpuOnly)
+                Text("GPU").tag(MLComputeUnits.cpuAndGPU)
+                Text("Neural Engine").tag(MLComputeUnits.cpuAndNeuralEngine)
+            }
+            .labelsHidden()
+            .pickerStyle(.menu)
+            .frame(width: 160)
+        } label: {
+            Text(label)
         }
     }
 }

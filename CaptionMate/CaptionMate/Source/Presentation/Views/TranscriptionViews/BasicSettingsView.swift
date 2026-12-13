@@ -45,14 +45,18 @@ struct BasicSettingsView: View {
     private var languageSelection: Binding<String?> {
         Binding(
             get: {
-                TranscriptionLanguageSelection.resolvedValue(
+                guard !viewModel.isAutoLanguageEnable else { return nil }
+                return TranscriptionLanguageSelection.resolvedValue(
                     selectedLanguage: viewModel.selectedLanguage,
                     availableLanguages: modelState.availableLanguages
                 )
             },
             set: { selectedLanguage in
-                guard let selectedLanguage else { return }
-                viewModel.selectedLanguage = selectedLanguage
+                viewModel.objectWillChange.send()
+                if let selectedLanguage {
+                    viewModel.selectedLanguage = selectedLanguage
+                }
+                viewModel.isAutoLanguageEnable = selectedLanguage == nil
             }
         )
     }
@@ -65,96 +69,89 @@ struct BasicSettingsView: View {
     }
 
     private var supportsLanguageSelection: Bool {
-        viewModel.whisperKit?.modelVariant.isMultilingual ?? false
+        modelState.modelState == .loaded && viewModel.whisperKit?.modelVariant.isMultilingual == true
     }
 
     var body: some View {
-        VStack(spacing: 16) {
-            Picker("decoding_options", selection: $viewModel.selectedTask) {
-                ForEach(DecodingTask.allCases, id: \.self) { task in
-                    Text(task == .translate
-                         ? LocalizedStringKey("Translate to English")
-                         : LocalizedStringKey("Transcribe")).tag(task.description)
+        VStack(alignment: .leading, spacing: 12) {
+            if viewModel.supportsTranslation {
+                Picker("decoding_options", selection: Binding(
+                    get: { viewModel.selectedTask },
+                    set: { task in
+                        viewModel.objectWillChange.send()
+                        viewModel.selectedTask = task
+                        if task == "translate" { viewModel.isAutoLanguageEnable = true }
+                    }
+                )) {
+                    Text("Transcribe").tag("transcribe")
+                    Text("Translate to English").tag("translate")
                 }
-            }
-            .labelsHidden()
-            .pickerStyle(.segmented)
-            .onChange(of: viewModel.selectedTask) { _, newValue in
-                if newValue == "translate" {
-                    viewModel.isAutoLanguageEnable = true
-                }
+                .labelsHidden()
+                .pickerStyle(.segmented)
             }
 
-            Grid(alignment: .leading, horizontalSpacing: 16, verticalSpacing: 8) {
-                GridRow {
-                    Toggle("Auto Language", isOn: $viewModel.isAutoLanguageEnable)
-                        .disabled(!supportsLanguageSelection || viewModel.selectedTask == "translate")
-                    languagePicker
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+            if modelState.modelState == .loaded, viewModel.whisperKit?.modelVariant.isMultilingual == false {
+                LabeledContent("Source Language") {
+                    Text(verbatim: viewModel.transcriptionLanguageTitle(for: "english"))
                 }
+            } else {
+                languagePicker
+            }
 
-                GridRow {
-                    Toggle("Speaker Diarization", isOn: speakerDiarizationSelection)
-                        .disabled(!viewModel.canChangeSpeakerDiarization)
-                        .accessibilityIdentifier("transcription.speakerDiarizationToggle")
-                    speakerOptions
-                        .frame(maxWidth: .infinity, alignment: .trailing)
+            HStack(spacing: 8) {
+                Toggle("Speaker Diarization", isOn: speakerDiarizationSelection)
+                    .toggleStyle(.checkbox)
+                    .disabled(!viewModel.canChangeSpeakerDiarization)
+                    .accessibilityIdentifier("transcription.speakerDiarizationToggle")
+                Spacer(minLength: 0)
+                if !viewModel.isSpeakerDiarizationAvailable {
+                    speakerModelLink
                 }
             }
-            .toggleStyle(.checkbox)
         }
     }
 
     private var languagePicker: some View {
         Picker("Source Language", selection: languageSelection) {
-            if languageSelection.wrappedValue == nil {
-                Text("Select language")
-                    .tag(nil as String?)
-            }
+            Text("Auto").tag(nil as String?)
+            Divider()
             ForEach(modelState.availableLanguages, id: \.self) { language in
                 Text(verbatim: viewModel.transcriptionLanguageTitle(for: language))
                     .tag(Optional(language))
             }
         }
         .pickerStyle(.menu)
-        .disabled(!supportsLanguageSelection || viewModel.isAutoLanguageEnable)
+        .disabled(!supportsLanguageSelection || viewModel.selectedTask == "translate")
+        .onChange(of: supportsLanguageSelection, initial: true) { _, ready in
+            if ready, !viewModel.isAutoLanguageEnable, languageSelection.wrappedValue == nil {
+                viewModel.isAutoLanguageEnable = true
+            }
+        }
         .accessibilityIdentifier("transcription.sourceLanguagePicker")
         .accessibilityValue(
             languageSelection.wrappedValue.map {
                 Text(verbatim: viewModel.transcriptionLanguageTitle(for: $0))
-            } ?? Text("Select language")
+            } ?? Text("Auto")
         )
     }
 
-    @ViewBuilder
-    private var speakerOptions: some View {
-        if viewModel.isSpeakerDiarizationAvailable {
-            if viewModel.enableSpeakerDiarization {
-                Picker("Speaker Count", selection: $viewModel.speakerDiarizationSpeakerCount) {
-                    ForEach(0 ... 8, id: \.self) { count in
-                        Text(viewModel.speakerCountOptionTitleKey(for: count)).tag(count)
-                    }
-                }
-                .pickerStyle(.menu)
-                .disabled(viewModel.isSpeakerDiarizationBusy)
-                .accessibilityIdentifier("transcription.speakerCountPicker")
-            }
-        } else if modelState.isSpeakerDiarizationModelPreparing {
-            HStack(spacing: 8) {
+    private var speakerModelLink: some View {
+        HStack(spacing: 8) {
+            if modelState.isSpeakerDiarizationModelPreparing {
                 ProgressView()
                     .controlSize(.small)
-                Text("Speaker model is still preparing.")
-                    .font(.callout)
+                    .accessibilityLabel("Speaker model is still preparing.")
+            } else if modelState.speakerDiarizationModelNeedsRepair {
+                Text("Needs repair")
+                    .foregroundStyle(.secondary)
+            } else {
+                Text("Not downloaded")
                     .foregroundStyle(.secondary)
             }
-        } else if modelState.speakerDiarizationModelNeedsRepair {
-            Button("Repair speaker model") {
-                viewModel.repairDefaultSpeakerDiarizationModel()
+            Button("Manage Models") {
+                viewModel.uiState.isModelmanagerViewPresented = true
             }
-        } else {
-            Button("Download speaker model") {
-                viewModel.prepareDefaultSpeakerDiarizationModelIfNeeded()
-            }
+            .accessibilityIdentifier("transcription.manageSpeakerModel")
         }
     }
 }

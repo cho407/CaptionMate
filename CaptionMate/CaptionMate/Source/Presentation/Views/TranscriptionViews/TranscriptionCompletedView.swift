@@ -34,13 +34,12 @@ struct TranscriptionReadBlock: Identifiable, Equatable {
 
         for (index, segment) in segments.enumerated() {
             let text = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
-
             let speakerID = speakerAssignments.indices.contains(index)
                 ? speakerAssignments[index]?.speakerID
                 : nil
 
-            if let lastIndex = blocks.indices.last,
+            // Keep an empty cue reachable for correction, even between turns by the same speaker.
+            if !text.isEmpty, let lastIndex = blocks.indices.last, !blocks[lastIndex].text.isEmpty,
                blocks[lastIndex].speakerID == speakerID,
                segment.start - blocks[lastIndex].end < 1.5,
                segment.end - blocks[lastIndex].start <= 20,
@@ -68,7 +67,7 @@ struct TranscriptionReadBlock: Identifiable, Equatable {
 
 struct TranscriptionModeHeader: View {
     @ObservedObject var viewModel: ContentViewModel
-    let currentIndex: Int?
+    let edit: () -> Void
     let find: () -> Void
     @Environment(\.undoManager) private var undoManager
 
@@ -90,10 +89,12 @@ struct TranscriptionModeHeader: View {
     }
 
     private var shouldShowHeader: Bool {
-        Self.shouldShow(
+        // Redo can remove the last cue again after the user has returned to reading.
+        let canRestore = viewModel.transcriptionResult != nil && undoManager?.canUndo == true
+        return Self.shouldShow(
             isTranscribing: viewModel.audioState.isTranscribing,
             isEditing: viewModel.uiState.isSubtitleEditing,
-            hasSegments: !viewModel.transcriptionState.confirmedSegments.isEmpty
+            hasSegments: !viewModel.transcriptionState.confirmedSegments.isEmpty || canRestore
         )
     }
 
@@ -129,6 +130,12 @@ struct TranscriptionModeHeader: View {
                     .help("Save Project")
                 }
                 Spacer()
+                if !viewModel.uiState.isSubtitleEditing && !viewModel.transcriptionState.confirmedSegments.isEmpty {
+                    Text("Click text to edit")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                }
                 Button(action: find) {
                     Label("Find", systemImage: "magnifyingglass").labelStyle(.iconOnly)
                 }
@@ -136,7 +143,7 @@ struct TranscriptionModeHeader: View {
                 .help("Find")
                 .disabled(viewModel.transcriptionState.confirmedSegments.isEmpty)
 
-                if viewModel.uiState.isSubtitleEditing {
+                if viewModel.uiState.isSubtitleEditing || undoManager?.canUndo == true || undoManager?.canRedo == true {
                     Button { undoManager?.undo() } label: {
                         Label("Undo", systemImage: "arrow.uturn.backward")
                             .labelStyle(.iconOnly)
@@ -151,6 +158,8 @@ struct TranscriptionModeHeader: View {
                     .disabled(undoManager?.canRedo != true || viewModel.isSpeakerDiarizationBusy)
                     .help("Redo")
                     .accessibilityIdentifier("transcription.redoButton")
+                }
+                if viewModel.uiState.isSubtitleEditing {
                     Button {
                         withAnimation(.easeInOut(duration: 0.16)) {
                             viewModel.applySubtitleEdits()
@@ -162,13 +171,8 @@ struct TranscriptionModeHeader: View {
                     .fixedSize()
                     .keyboardShortcut(.return, modifiers: [.command])
                     .accessibilityIdentifier("transcription.applyEditsButton")
-                } else {
-                    Button {
-                        withAnimation(.easeInOut(duration: 0.16)) {
-                            viewModel.beginSubtitleEditing()
-                            viewModel.uiState.focusedSubtitleSegmentIndex = currentIndex
-                        }
-                    } label: {
+                } else if !viewModel.transcriptionState.confirmedSegments.isEmpty {
+                    Button(action: edit) {
                         Label("Edit Subtitles", systemImage: "pencil")
                     }
                     .buttonStyle(.bordered)
@@ -187,6 +191,7 @@ struct TranscriptionCompletedView: View {
     @ObservedObject var viewModel: ContentViewModel
     let currentIndex: Int?
     let followsPlayback: Bool
+    let edit: (Int) -> Void
     @Environment(\.colorScheme) private var colorScheme
 
     @State private var blocks: [TranscriptionReadBlock] = []
@@ -199,9 +204,8 @@ struct TranscriptionCompletedView: View {
     }
 
     var body: some View {
-        let activeID = currentIndex.flatMap { index in
-            blocks.last { $0.id <= index && index <= $0.lastIndex }?.id
-        }
+        let activeID = blockID(containing: currentIndex)
+        let destination = followsPlayback ? activeID : blockID(containing: viewModel.uiState.focusedSubtitleSegmentIndex)
         ScrollViewReader { proxy in
             ScrollView {
                 LazyVStack(alignment: .leading, spacing: 16) {
@@ -220,14 +224,25 @@ struct TranscriptionCompletedView: View {
             .background(Color.transcriptionBackground(for: colorScheme))
             .frame(maxWidth: .infinity)
             .defaultScrollAnchor(.top)
-            .textSelection(.enabled)
             .accessibilityIdentifier("transcription.completedView")
-            .onChange(of: followsPlayback ? activeID : nil, initial: true) { _, id in
+            .onChange(of: destination, initial: true) { _, id in
                 if let id { proxy.scrollTo(id, anchor: .center) }
             }
         }
         .onChange(of: viewModel.transcriptionState.confirmedSegments, initial: true) { groupParagraphs() }
         .onChange(of: viewModel.transcriptionState.speakerAssignments) { groupParagraphs() }
+    }
+
+    private func blockID(containing index: Int?) -> Int? {
+        guard let index else { return nil }
+        var low = blocks.startIndex
+        var high = blocks.endIndex
+        while low < high {
+            let mid = low + (high - low) / 2
+            if blocks[mid].lastIndex < index { low = mid + 1 } else { high = mid }
+        }
+        guard low < blocks.endIndex, blocks[low].id <= index else { return nil }
+        return blocks[low].id
     }
 
     private func paragraph(_ block: TranscriptionReadBlock, active: Bool) -> some View {
@@ -254,41 +269,42 @@ struct TranscriptionCompletedView: View {
                         .foregroundStyle(.secondary)
                 }
             }
-            Text(attributedText(for: block))
-                .font(.body)
-                .lineSpacing(3)
-                .multilineTextAlignment(.leading)
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .environment(\.openURL, OpenURLAction { url in
-                    guard url.scheme == "captionmate-cue", let index = Int(url.lastPathComponent) else { return .discarded }
-                    viewModel.selectSubtitle(at: index)
-                    return .handled
-                })
-                .accessibilityIdentifier("transcription.completedText.\(block.id)")
+            let cues = viewModel.transcriptionState.confirmedSegments
+            if viewModel.audioState.isTranscribing || !cues.indices.contains(block.lastIndex) {
+                Text(verbatim: block.text)
+                    .textSelection(.enabled)
+                    .accessibilityIdentifier("transcription.completedText.\(block.id)")
+            } else {
+                VStack(alignment: .leading, spacing: 2) {
+                    ForEach(block.id ... block.lastIndex, id: \.self) { index in
+                        let text = cues[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+                        Button { edit(index) } label: {
+                            Group {
+                                if text.isEmpty {
+                                    Text("Empty subtitle").foregroundStyle(.secondary)
+                                } else {
+                                    Text(verbatim: text)
+                                        .foregroundStyle(index == currentIndex ? Color.accentColor : .primary)
+                                }
+                            }
+                            .multilineTextAlignment(.leading)
+                            .lineSpacing(3)
+                            .padding(.vertical, 2)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("Click text to edit")
+                        .accessibilityIdentifier("transcription.completedText.\(index)")
+                    }
+                }
+            }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
         .padding(8)
         .background(active ? Color.accentColor.opacity(0.08) : .clear, in: RoundedRectangle(cornerRadius: 6))
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("transcription.completedBlock.\(block.id)")
-    }
-
-    private func attributedText(for block: TranscriptionReadBlock) -> AttributedString {
-        let cues = viewModel.transcriptionState.confirmedSegments
-        guard viewModel.canPlayImportedAudio, cues.indices.contains(block.lastIndex) else {
-            return AttributedString(block.text)
-        }
-        var paragraph = AttributedString()
-        for index in block.id ... block.lastIndex {
-            let text = cues[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !text.isEmpty else { continue }
-            var phrase = AttributedString(text)
-            phrase.link = URL(string: "captionmate-cue://subtitle/\(index)")
-            phrase.foregroundColor = index == currentIndex ? Color.accentColor : .primary
-            if !paragraph.characters.isEmpty { paragraph.append(AttributedString(" ")) }
-            paragraph.append(phrase)
-        }
-        return paragraph
     }
 
     @ViewBuilder

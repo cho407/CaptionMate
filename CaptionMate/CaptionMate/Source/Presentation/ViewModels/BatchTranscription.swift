@@ -15,7 +15,6 @@
 //
 
 import Foundation
-import WhisperKit
 
 struct BatchTranscriptionProgress {
     let firstIndex: Int

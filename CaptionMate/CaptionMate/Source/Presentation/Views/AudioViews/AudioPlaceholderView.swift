@@ -27,53 +27,49 @@ struct AudioPlaceholderView: View {
     let isTargeted: Bool
     let openFiles: () -> Void
     @Environment(\.isEnabled) private var isEnabled
+    @State private var isHovering = false
 
     var body: some View {
+        let highlighted = isEnabled && (isHovering || isTargeted)
+        let outline = RoundedRectangle(cornerRadius: 12)
         VStack(spacing: 16) {
             VStack(spacing: 8) {
                 Image(systemName: "waveform.badge.plus")
                     .font(.largeTitle)
-                    .foregroundStyle(isTargeted ? Color.accentColor : .secondary)
-                    .accessibilityHidden(true)
-                Text("Audio or Video")
+                    .foregroundStyle(highlighted ? Color.accentColor : .secondary)
+                Text("Audio, Video or Subtitles")
                     .font(.title2.weight(.semibold))
-                Text("Drop one or more files here.")
+                Text("Drop audio or video files, or one SRT or VTT file.")
                     .foregroundStyle(.secondary)
             }
             .multilineTextAlignment(.center)
-            .allowsHitTesting(false)
-
             Button(action: openFiles) {
                 HStack(spacing: 8) {
                     Text("Import Files")
+                        .font(.headline)
                     Text(verbatim: "⌘O")
                         .font(.callout)
-                        .accessibilityHidden(true)
                 }
             }
-            .buttonStyle(.borderedProminent)
             .controlSize(.large)
+            .buttonStyle(.borderedProminent)
+            .accessibilityLabel("Import Files")
+            .accessibilityHint("Drop audio or video files, or one SRT or VTT file.")
             .accessibilityIdentifier("Import File")
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background {
-            RoundedRectangle(cornerRadius: 12)
-                .fill(Color(nsColor: .controlBackgroundColor))
-                .contentShape(Rectangle())
-                .onTapGesture {
-                    if isEnabled { openFiles() }
-                }
-                .accessibilityHidden(true)
-        }
+        .background(Color(nsColor: .controlBackgroundColor), in: outline)
         .overlay {
-            RoundedRectangle(cornerRadius: 12)
-                .strokeBorder(
-                    isTargeted ? Color.accentColor : Color(nsColor: .separatorColor),
-                    style: StrokeStyle(lineWidth: isTargeted ? 2 : 1, dash: isTargeted ? [] : [8, 4])
-                )
-                .allowsHitTesting(false)
+            outline.strokeBorder(
+                highlighted ? Color.accentColor : Color(nsColor: .separatorColor),
+                style: StrokeStyle(lineWidth: isTargeted ? 2 : 1, dash: isTargeted ? [] : [8, 4])
+            )
+            .allowsHitTesting(false)
         }
+        .contentShape(Rectangle())
+        .onTapGesture(perform: openFiles)
+        .onHover { isHovering = $0 }
         .padding(16)
     }
 }

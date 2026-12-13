@@ -48,12 +48,6 @@ struct ContentView: View {
             }
             .navigationBarBackButtonHidden(true)
         }
-        .fileImporter(
-            isPresented: $viewModel.uiState.isFilePickerPresented,
-            allowedContentTypes: [.audio, .movie],
-            allowsMultipleSelection: true,
-            onCompletion: viewModel.handleFilePicker
-        )
         .sheet(isPresented: $viewModel.uiState.isModelmanagerViewPresented) {
             ModelManagerView(viewModel: viewModel)
                 .frame(minWidth: 600, minHeight: 500)
@@ -72,11 +66,7 @@ struct ContentView: View {
         .onAppear {
             viewModel.fetchModels()
             viewModel.refreshProjectLibrary()
-            if viewModel.enableSpeakerDiarization {
-                viewModel.prepareDefaultSpeakerDiarizationModelIfNeeded()
-            } else {
-                viewModel.refreshSpeakerDiarizationModelState()
-            }
+            viewModel.refreshSpeakerDiarizationModelState()
             viewModel.presentFirstRunGuideIfNeeded()
 #if DEBUG
             viewModel.activateSpeakerFixtureNavigationForUITestingIfNeeded()

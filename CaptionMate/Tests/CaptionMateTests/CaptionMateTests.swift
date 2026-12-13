@@ -1975,6 +1975,16 @@ struct ContentViewModelTests {
         #expect(viewModel.chunkingStrategy == .vad)
     }
 
+    @Test("새 녹음에는 이전 프로젝트의 화자 수가 적용되지 않음") @MainActor
+    func recordingSpecificHeadcount() {
+        let model = ContentViewModel()
+        model.speakerDiarizationSpeakerCount = 3
+        #expect(model.speakerDiarizationExpectedSpeakerCount() == 3)
+        #expect(ContentViewModel().speakerDiarizationExpectedSpeakerCount() == nil)
+        model.resetState()
+        #expect(model.speakerDiarizationExpectedSpeakerCount() == nil)
+    }
+
     @Test("화자 수 자동 기본값과 이름 지정 테스트") @MainActor
     func testSpeakerCountAndNameOptions() throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

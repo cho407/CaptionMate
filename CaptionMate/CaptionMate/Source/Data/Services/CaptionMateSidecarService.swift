@@ -127,6 +127,14 @@ enum CaptionMateSidecarService {
     }
 }
 
+extension CaptionMateSidecar.Segment {
+    init(_ cue: TranscriptionSegment, at index: Int, assignments: [SpeakerSegmentAssignment?]) {
+        self.init(start: cue.start, end: cue.end, text: cue.text,
+                  speakerID: assignments.indices.contains(index) ? assignments[index]?.speakerID : nil,
+                  words: cue.words)
+    }
+}
+
 extension CaptionMateSidecar {
     init(
         result: TranscriptionResult,
@@ -139,18 +147,23 @@ extension CaptionMateSidecar {
         speakerDiarizationSpeakerCount: Int,
         speakerAnalysis: SpeakerAnalysisRecord? = nil
     ) {
+        self.init(segments: result.segments, language: result.language, audioFileName: audioFileName,
+                  speakerAssignments: speakerAssignments, speakerNames: speakerNames, selectedExportPreset: selectedExportPreset,
+                  frameRate: frameRate, includeSpeakerLabelsInExport: includeSpeakerLabelsInExport,
+                  speakerDiarizationSpeakerCount: speakerDiarizationSpeakerCount, speakerAnalysis: speakerAnalysis)
+    }
+
+    init(
+        segments: [TranscriptionSegment], language: String, audioFileName: String,
+        speakerAssignments: [SpeakerSegmentAssignment?], speakerNames: [Int: String],
+        selectedExportPreset: SubtitleExportPreset, frameRate: Double, includeSpeakerLabelsInExport: Bool,
+        speakerDiarizationSpeakerCount: Int, speakerAnalysis: SpeakerAnalysisRecord?
+    ) {
         self.version = Self.currentVersion
         self.audioFileName = audioFileName
-        self.language = result.language
-        self.segments = result.segments.enumerated().map { index, segment in
-            Segment(
-                start: segment.start,
-                end: segment.end,
-                text: segment.text,
-                speakerID: speakerAssignments.indices.contains(index) ?
-                    speakerAssignments[index]?.speakerID : nil,
-                words: segment.words
-            )
+        self.language = language
+        self.segments = segments.enumerated().map { index, segment in
+            Segment(segment, at: index, assignments: speakerAssignments)
         }
         self.speakerNames = Dictionary(
             uniqueKeysWithValues: speakerNames.map { key, value in

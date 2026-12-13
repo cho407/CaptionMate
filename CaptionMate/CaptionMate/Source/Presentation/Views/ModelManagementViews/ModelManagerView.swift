@@ -29,6 +29,7 @@ struct ModelManagerView: View {
     @ObservedObject var modelState: ModelManagementState
     @Environment(\.dismiss) private var dismiss
     @State private var searchText: String = ""
+    @State private var confirmSpeakerDownload = false
 
     init(viewModel: ContentViewModel) {
         self.viewModel = viewModel
@@ -105,7 +106,7 @@ struct ModelManagerView: View {
         }
     }
 
-    private var speakerModelActionLabel: String {
+    private var speakerModelActionLabel: LocalizedStringKey {
         if modelState.speakerDiarizationModelNeedsUpdate {
             return "Update speaker model"
         }
@@ -115,14 +116,30 @@ struct ModelManagerView: View {
         return "Download speaker model"
     }
 
-    private var speakerModelActionSymbol: String {
-        if modelState.speakerDiarizationModelNeedsUpdate {
-            return "arrow.triangle.2.circlepath"
+    private var canPrepareSpeakerModel: Bool {
+        viewModel.canChangeModel && !viewModel.isExporting && !modelState.isSpeakerDiarizationModelPreparing
+    }
+
+    private var speakerModelAction: some View {
+        Button(speakerModelActionLabel) {
+            confirmSpeakerDownload = true
         }
-        if modelState.speakerDiarizationModelNeedsRepair {
-            return "wrench.and.screwdriver"
+        .disabled(!canPrepareSpeakerModel)
+        .accessibilityIdentifier("modelManager.speakerModelActionButton")
+        .alert(speakerModelActionLabel, isPresented: $confirmSpeakerDownload) {
+            Button("Download speaker model") {
+                guard canPrepareSpeakerModel else { return }
+                if modelState.speakerDiarizationModelNeedsRepair || modelState.speakerDiarizationModelNeedsUpdate {
+                    viewModel.repairDefaultSpeakerDiarizationModel()
+                } else {
+                    viewModel.prepareDefaultSpeakerDiarizationModelIfNeeded(showSuccessMessage: true)
+                }
+            }
+            .accessibilityIdentifier("modelManager.confirmSpeakerDownload")
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Model downloads and model catalog checks use network access. Audio inference stays on your device.")
         }
-        return "arrow.down.circle"
     }
 
     var body: some View {
@@ -264,51 +281,21 @@ struct ModelManagerView: View {
                             .foregroundStyle(.secondary)
                             .accessibilityLabel(Text("Speaker model size"))
 
-                        if modelState.speakerDiarizationModelState == .unloading {
-                            ProgressView()
-                                .frame(width: 90)
-                                .accessibilityIdentifier("modelManager.speakerModelProgress")
-                        } else if modelState.isSpeakerDiarizationModelPreparing {
-                            if let progress = modelState.speakerDiarizationModelProgress {
-                                ProgressView(value: Double(progress))
-                                    .frame(width: 90)
-                                    .accessibilityIdentifier("modelManager.speakerModelProgress")
-                            } else {
-                                ProgressView()
-                                    .frame(width: 90)
-                                    .accessibilityIdentifier("modelManager.speakerModelProgress")
-                            }
-                            Button {
+                        if modelState.speakerDiarizationModelState == .downloading {
+                            Button("Cancel speaker model download") {
                                 viewModel.cancelDefaultSpeakerDiarizationModelDownload()
-                            } label: {
-                                Image(systemName: "xmark.circle.fill")
-                                    .foregroundStyle(.red)
                             }
-                            .buttonStyle(.borderless)
-                            .help("Cancel speaker model download")
-                            .accessibilityLabel(Text("Cancel speaker model download"))
-                        } else if modelState.shouldShowSpeakerDiarizationModelAction {
-                            Button {
-                                if modelState.speakerDiarizationModelNeedsRepair ||
-                                    modelState.speakerDiarizationModelNeedsUpdate {
-                                    viewModel.repairDefaultSpeakerDiarizationModel()
-                                } else {
-                                    viewModel.prepareDefaultSpeakerDiarizationModelIfNeeded(
-                                        showSuccessMessage: true
-                                    )
-                                }
-                            } label: {
-                                Image(systemName: speakerModelActionSymbol)
-                            }
-                            .buttonStyle(.borderless)
-                            .help(speakerModelActionLabel)
-                            .accessibilityLabel(Text(speakerModelActionLabel))
-                            .accessibilityIdentifier("modelManager.speakerModelActionButton")
-                        } else {
-                            Image(systemName: "checkmark.circle.fill")
-                                .foregroundStyle(.green)
-                                .accessibilityHidden(true)
+                            .accessibilityIdentifier("modelManager.cancelSpeakerDownload")
+                        } else if modelState.shouldShowSpeakerDiarizationModelAction,
+                                  !modelState.isSpeakerDiarizationModelPreparing {
+                            speakerModelAction
                         }
+                    }
+
+                    if modelState.isSpeakerDiarizationModelPreparing {
+                        ProgressView(value: modelState.speakerDiarizationModelProgress)
+                            .progressViewStyle(.linear)
+                            .accessibilityIdentifier("modelManager.speakerModelProgress")
                     }
 
                     Text("Required for speaker diarization. Stored locally for offline speaker labels.")
@@ -318,7 +305,7 @@ struct ModelManagerView: View {
                         .accessibilityIdentifier("modelManager.speakerModelCaption")
 
                     if let error = modelState.speakerDiarizationModelError,
-                       !modelState.isSpeakerDiarizationModelReady {
+                       error != "Update available", !modelState.isSpeakerDiarizationModelPreparing {
                         Text(LocalizedStringKey(error))
                             .font(.caption2)
                             .foregroundStyle(.orange)
@@ -739,7 +726,7 @@ struct ModelRowView: View {
                         .foregroundColor(.red)
                 }
                 .help("You must unload the model before deleting it")
-                .disabled(!viewModel.canChangeModel)
+                .disabled(!viewModel.canChangeModel || viewModel.isExporting)
             } else if viewModel.modelManagementState.isCancelling(model: model) {
                 // 취소 중 - 취소 아이콘
                 Image(systemName: "hourglass")
@@ -779,7 +766,11 @@ struct ModelRowView: View {
                         .scaleEffect(0.6)
                 }
             } else {
-                // 로드되지 않은 로컬 모델 - 삭제 버튼
+                Button("Load Model") {
+                    viewModel.selectModel(model)
+                }
+                .disabled(!viewModel.canChangeModel || viewModel.isExporting)
+
                 Button {
                     isDeleteConfirmationPresented = true
                 } label: {
@@ -789,7 +780,7 @@ struct ModelRowView: View {
                 }
                 .buttonStyle(.plain)
                 .help("Delete Model")
-                .disabled(!viewModel.canChangeModel)
+                .disabled(!viewModel.canChangeModel || viewModel.isExporting)
             }
 
         } else if viewModel.modelManagementState.isCancelling(model: model) {
@@ -817,15 +808,9 @@ struct ModelRowView: View {
                 )
                 .help("Downloading...")
         } else {
-            // 다운로드 가능한 모델 - 다운로드 버튼
-            Button {
+            Button("Download Model") {
                 viewModel.downloadModel(model)
-            } label: {
-                Image(systemName: "arrow.down.circle")
-                    .foregroundStyle(.blue)
-                    .imageScale(.medium)
             }
-            .buttonStyle(.plain)
             .disabled(!viewModel.modelManagementState.canStartDownload(model: model))
             .help(viewModel.modelManagementState.canStartDownload(model: model) ?
                 "Download Model" : "Download already scheduled")

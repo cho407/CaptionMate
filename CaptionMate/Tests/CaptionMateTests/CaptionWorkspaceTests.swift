@@ -15,6 +15,7 @@
 //
 
 @testable import CaptionMate
+import CaptionMateKit
 import AVFoundation
 import Foundation
 import Testing
@@ -75,12 +76,76 @@ struct CaptionWorkspaceTests {
         #expect(model.audioPlaybackState.currentPlayerTime == 1.25)
         #expect(model.audioPlayer?.isPlaying == false)
         #expect(model.audioState.totalDuration == 2)
+
+        model.beginSubtitleEditing(at: 0)
+        #expect(model.uiState.isSubtitleEditing && model.uiState.focusedSubtitleSegmentIndex == 0)
+        #expect(model.audioPlaybackState.currentPlayerTime == 1.25)
+        #expect(model.audioPlayer?.isPlaying == false)
+    }
+
+    @Test("An empty cue stays directly editable between grouped turns, without audio") @MainActor
+    func editsEmptyCueInPlace() {
+        let model = ContentViewModel()
+        model.transcriptionState.confirmedSegments = [
+            .init(start: 0, end: 1, text: "First"),
+            .init(start: 1, end: 2, text: "  "),
+            .init(start: 2, end: 3, text: "Last"),
+        ]
+        let blocks = TranscriptionReadBlock.grouped(
+            segments: model.transcriptionState.confirmedSegments, speakerAssignments: []
+        )
+        #expect(blocks.map(\.id) == [0, 1, 2])
+        model.beginSubtitleEditing(at: 1)
+        #expect(model.uiState.isSubtitleEditing && model.uiState.focusedSubtitleSegmentIndex == 1)
+        model.updateTranscriptionSegmentText(at: 1, text: "수정")
+        model.applySubtitleEdits()
+        #expect(model.transcriptionState.confirmedSegments.map(\.text) == ["First", "수정", "Last"])
+        #expect(!model.uiState.isSubtitleEditing && model.uiState.focusedSubtitleSegmentIndex == 1)
+    }
+
+    @Test("Undo restores a deleted Korean correction and then its original word timings") @MainActor
+    func composedEditAndDeleteHistory() {
+        let model = ContentViewModel()
+        let words = [WordTiming(word: "원문", tokens: [1], start: 1, end: 2, probability: 1)]
+        let cues: [TranscriptionSegment] = [
+            .init(start: 0, end: 1, text: "Keep"),
+            .init(start: 1, end: 2, text: "원문", words: words),
+        ]
+        model.transcriptionState.confirmedSegments = cues
+        model.transcriptionState.speakerAssignments = [nil, .init(speakerID: 2)]
+        model.transcriptionResult = .init(text: "Keep 원문", segments: cues, language: "ko", timings: .init())
+        let undo = UndoManager()
+        undo.groupsByEvent = false
+        model.subtitleUndoManager = undo
+        model.beginSubtitleEditing(at: 1)
+        undo.beginUndoGrouping()
+        model.updateTranscriptionSegmentText(at: 1, text: "ㅎ")
+        undo.endUndoGrouping()
+        model.updateTranscriptionSegmentText(at: 1, text: "한", continuingComposition: true)
+        #expect(model.transcriptionResult?.segments.last?.text == "한")
+        #expect(model.transcriptionResult?.segments.last?.words == nil)
+        undo.beginUndoGrouping()
+        model.deleteTranscriptionSegment(at: 1)
+        undo.endUndoGrouping()
+        #expect(model.transcriptionResult?.text == "Keep")
+        undo.undo()
+        #expect(model.transcriptionResult?.text == "Keep 한")
+        #expect(model.speakerAssignment(forSegmentAt: 1)?.speakerID == 2)
+        undo.undo()
+        #expect(model.transcriptionResult?.segments == cues)
+        #expect(model.transcriptionResult?.text == "Keep 원문")
+        #expect(model.uiState.focusedSubtitleSegmentIndex == 1)
+        undo.redo()
+        #expect(model.transcriptionResult?.text == "Keep 한")
+        #expect(model.transcriptionResult?.segments.last?.words == nil)
+        undo.redo()
+        #expect(model.transcriptionResult?.segments.map(\.text) == ["Keep"])
     }
 
     @Test("At a shared boundary the newer cue wins; overlapping voices resume and silence has no highlight")
     func playheadUsesOriginalIndices() {
-        let timeline = CaptionTimeline([
-            .init(start: 2, end: 3, text: "Reply"),
+        let timeline = PlaybackIndex([
+            TranscriptionSegment(start: 2, end: 3, text: "Reply"),
             .init(start: 0, end: 5, text: "Host"),
             .init(start: 3, end: 4, text: "Guest"),
             .init(start: 7, end: 7, text: "Invalid"),

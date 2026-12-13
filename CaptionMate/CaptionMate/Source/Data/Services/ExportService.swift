@@ -21,9 +21,7 @@
 //  Created by 조형구 on 3/28/25.
 //
 
-import AppKit
 import Foundation
-import UniformTypeIdentifiers
 import WhisperKit
 
 // MARK: - ExportService
@@ -35,29 +33,35 @@ enum ExportOutcome {
 }
 
 struct ExportService {
-    /// 파일 내보내기 함수
-    static func exportTranscriptionResult(result: TranscriptionResult,
-                                          defaultFileName: String = "Subtitle",
-                                          frameRate: Double = 30.0,
-                                          fileType: SubtitleFileType,
-                                          revealInFinder: Bool = false) async -> ExportOutcome {
-        let allowedContentTypes = [fileType.utType]
-        let (saveURL, _) = await NSSavePanel.showSavePanel(
-            allowedFileTypes: allowedContentTypes,
-            defaultFileName: defaultFileName
-        )
-        guard let saveURL else {
-            return .cancelled
-        }
+    /// Only replace a known export suffix. Preserve dotted stems such as "interview.v2".
+    static func fileName(_ name: String, for format: SubtitleFileType) -> String {
+        let fileName = name as NSString
+        let stem = SubtitleFileType(rawValue: fileName.pathExtension.lowercased()) == nil
+            ? name : fileName.deletingPathExtension
+        return "\(stem).\(format.rawValue)"
+    }
 
-        let outcome = write(result, to: saveURL, fileType: fileType, frameRate: frameRate)
-        if revealInFinder, case let .success(path) = outcome {
-            let url = outputURL(for: path)
-            await MainActor.run {
-                NSWorkspace.shared.activateFileViewerSelecting([url])
-            }
+    /// Writers append their own extension. Never silently redirect an approved overwrite elsewhere.
+    static func validateDestination(_ url: URL, format: SubtitleFileType) throws {
+        let stem = url.deletingPathExtension().lastPathComponent
+        guard url.isFileURL, !url.hasDirectoryPath, url.pathExtension == format.rawValue,
+              !stem.isEmpty, stem != ".", stem != "..",
+              stem == stem.trimmingCharacters(in: .whitespacesAndNewlines),
+              stem.rangeOfCharacter(from: CharacterSet(charactersIn: "/\\:").union(.controlCharacters)) == nil else {
+            throw AdditionalResultWriterError.unsafeOutputFileName(url.lastPathComponent)
         }
-        return outcome
+    }
+
+    // Keep synchronous writers and recovery encoding off the main actor.
+    static func exportTranscriptionResult(
+        result: TranscriptionResult, to url: URL, options: SubtitleExportOptions
+    ) async -> ExportOutcome {
+        guard !Task.isCancelled else { return .cancelled }
+        return write(result, to: url, fileType: options.format, frameRate: options.frameRate)
+    }
+
+    static func writeRecovery(_ sidecar: CaptionMateSidecar, nextTo url: URL) async throws -> URL {
+        try CaptionMateSidecarService.write(sidecar, nextToMediaURL: url)
     }
 
     static func outputURL(for path: String) -> URL {
@@ -68,6 +72,12 @@ struct ExportService {
     static func write(
         _ result: TranscriptionResult, to saveURL: URL, fileType: SubtitleFileType, frameRate: Double
     ) -> ExportOutcome {
+        do {
+            try validateDestination(saveURL, format: fileType)
+        } catch {
+            return .failure(error)
+        }
+
         // 저장 경로에서 outputDir와 파일 이름을 분리
         let outputDir = saveURL.deletingLastPathComponent().path
         let baseFileName = saveURL.deletingPathExtension().lastPathComponent

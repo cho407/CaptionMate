@@ -21,16 +21,20 @@
 //  Created by 조형구 on 3/21/25.
 //
 
+import AppKit
 import SwiftUI
+import CaptionMateKit
 import WhisperKit
 
 struct TranscriptionView: View {
     @ObservedObject var viewModel: ContentViewModel
     @Environment(\.undoManager) private var undoManager
-    @State private var timeline = CaptionTimeline([])
+    @State private var timeline: PlaybackIndex?
     @State private var playhead: Int?
     @State private var follow = true
     @State private var showSpeakers = false
+    @State private var pendingTextFocus: Int?
+    @State private var saveAfterReview = false
     @FocusState private var searchFocused: Bool
 
     private var segments: [TranscriptionSegment] { viewModel.transcriptionState.confirmedSegments }
@@ -43,16 +47,32 @@ struct TranscriptionView: View {
     }
 
     private func updatePlayhead(_ time: TimeInterval) {
-        let index = viewModel.canPlayImportedAudio ? timeline.index(at: time) : nil
+        let index = viewModel.canPlayImportedAudio ? timeline?.index(at: time) : nil
         if playhead != index { playhead = index }
+    }
+
+    private func editCue(_ index: Int) {
+        guard !viewModel.audioState.isTranscribing, segments.indices.contains(index) else { return }
+        searchFocused = false
+        follow = false
+        pendingTextFocus = index
+        viewModel.beginSubtitleEditing(at: index)
     }
 
     var body: some View {
         VStack(spacing: 0) {
-            TranscriptionModeHeader(viewModel: viewModel, currentIndex: playhead) {
+            TranscriptionModeHeader(viewModel: viewModel) {
+                let selected = viewModel.uiState.focusedSubtitleSegmentIndex.flatMap {
+                    segments.indices.contains($0) ? $0 : nil
+                }
+                editCue((follow ? playhead : selected) ?? playhead ?? 0)
+            } find: {
+                pendingTextFocus = nil
+                follow = false
                 if !viewModel.uiState.isSubtitleEditing { viewModel.beginSubtitleEditing() }
                 Task { @MainActor in
                     await Task.yield()
+                    guard pendingTextFocus == nil, viewModel.uiState.isSubtitleEditing else { return }
                     searchFocused = true
                 }
             }
@@ -94,14 +114,22 @@ struct TranscriptionView: View {
                 let wide = geometry.size.width >= 760
                 let layout = wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
                 layout {
-                    if viewModel.uiState.isSubtitleEditing {
-                        SubtitleEditor(viewModel: viewModel, playhead: playhead, follow: $follow)
+                    if segments.isEmpty && !viewModel.audioState.isTranscribing &&
+                        (viewModel.uiState.isSubtitleEditing || viewModel.transcriptionResult != nil) {
+                        ContentUnavailableView("No subtitles are ready.", systemImage: "captions.bubble")
+                    } else if viewModel.uiState.isSubtitleEditing {
+                        SubtitleEditor(
+                            viewModel: viewModel, playhead: playhead, follow: $follow,
+                            pendingTextFocus: $pendingTextFocus, edit: editCue
+                        )
                     } else {
-                        TranscriptionCompletedView(viewModel: viewModel, currentIndex: playhead, followsPlayback: follow)
+                        TranscriptionCompletedView(
+                            viewModel: viewModel, currentIndex: playhead, followsPlayback: follow, edit: editCue
+                        )
                     }
                     if viewModel.uiState.showSubtitleReview && !viewModel.uiState.subtitleReviewIsForExport {
                         Divider()
-                        SubtitleReviewPanel(viewModel: viewModel, forExport: false)
+                        SubtitleReviewPanel(viewModel: viewModel, forExport: false, saveAfterReview: $saveAfterReview)
                             .frame(width: wide ? 272 : nil, height: wide ? nil : min(196, geometry.size.height * 0.5))
                     }
                 }
@@ -134,8 +162,12 @@ struct TranscriptionView: View {
         .accessibilityIdentifier("transcription.view")
         .onAppear { viewModel.subtitleUndoManager = undoManager }
         .onChange(of: undoManager) { _, manager in viewModel.subtitleUndoManager = manager }
-        .onChange(of: segments, initial: true) { _, cues in
-            timeline = CaptionTimeline(cues)
+        .onChange(of: segments, initial: true) { previous, cues in
+            // Text edits don't change which caption is playing. Never rebuild the index while typing.
+            if timeline != nil, previous.elementsEqual(cues, by: { $0.start == $1.start && $0.end == $1.end }) {
+                return
+            }
+            timeline = PlaybackIndex(cues)
             updatePlayhead(viewModel.audioPlaybackState.currentPlayerTime)
         }
         .onReceive(viewModel.audioPlaybackState.$currentPlayerTime) { time in
@@ -144,9 +176,16 @@ struct TranscriptionView: View {
         .onChange(of: viewModel.canPlayImportedAudio) { _, _ in
             updatePlayhead(viewModel.audioPlaybackState.currentPlayerTime)
         }
-        .sheet(isPresented: exportPresented) {
-            SubtitleReviewPanel(viewModel: viewModel, forExport: true)
-                .frame(width: 840, height: 600)
+        .sheet(isPresented: exportPresented, onDismiss: {
+            guard saveAfterReview else {
+                viewModel.clearExportPreview()
+                return
+            }
+            saveAfterReview = false
+            Task { await viewModel.exportTranscription() }
+        }) {
+            SubtitleReviewPanel(viewModel: viewModel, forExport: true, saveAfterReview: $saveAfterReview)
+                .frame(width: 800, height: 552)
                 .environment(\.locale, .init(identifier: viewModel.appLanguage))
         }
         .confirmationDialog(
@@ -169,6 +208,8 @@ private struct SubtitleEditor: View {
     @ObservedObject var viewModel: ContentViewModel
     let playhead: Int?
     @Binding var follow: Bool
+    @Binding var pendingTextFocus: Int?
+    let edit: (Int) -> Void
     @Environment(\.colorScheme) private var colorScheme
 
     var body: some View {
@@ -181,7 +222,9 @@ private struct SubtitleEditor: View {
                             index: index,
                             selected: (viewModel.uiState.focusedSubtitleSegmentIndex ?? 0) == index,
                             playing: playhead == index,
-                            follow: $follow
+                            follow: $follow,
+                            pendingTextFocus: $pendingTextFocus,
+                            edit: edit
                         )
                         .id(index)
                         Divider()
@@ -192,7 +235,7 @@ private struct SubtitleEditor: View {
             .background(Color.transcriptionBackground(for: colorScheme))
             .accessibilityIdentifier("transcription.editorView")
             .onChange(of: viewModel.uiState.focusedSubtitleSegmentIndex, initial: true) { _, index in
-                if let index { proxy.scrollTo(index, anchor: .center) }
+                if let index { proxy.scrollTo(index) }
             }
             .onChange(of: follow ? playhead : nil) { _, index in
                 if let index { proxy.scrollTo(index, anchor: .center) }
@@ -207,7 +250,8 @@ private struct SubtitleEditorRow: View {
     let selected: Bool
     let playing: Bool
     @Binding var follow: Bool
-    @FocusState private var typing: Bool
+    @Binding var pendingTextFocus: Int?
+    let edit: (Int) -> Void
 
     var body: some View {
         if viewModel.transcriptionState.confirmedSegments.indices.contains(index) {
@@ -250,26 +294,24 @@ private struct SubtitleEditorRow: View {
                 }
                 .buttonStyle(.borderless)
                 if selected {
-                    if viewModel.enableTimestamps {
-                        SubtitleTimingFieldsView(viewModel: viewModel, index: index)
-                    }
-                    TextEditor(text: Binding(
-                        get: {
-                            let cues = viewModel.transcriptionState.confirmedSegments
-                            return cues.indices.contains(index) ? cues[index].text : ""
-                        },
-                        set: { viewModel.updateTranscriptionSegmentText(at: index, text: $0) }
-                    ))
-                    .font(.body)
-                    .focused($typing)
-                    .onChange(of: typing) { _, active in if active { follow = false } }
-                    .scrollContentBackground(.hidden)
-                    .frame(minHeight: 52)
+                    SubtitleCueEditor(
+                        viewModel: viewModel, index: index, text: segment.text,
+                        pendingFocus: $pendingTextFocus, follow: $follow
+                    )
+                    .frame(height: 52)
                     .padding(4)
                     .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 4))
-                    .accessibilityIdentifier("transcription.segmentText.\(index)")
+
+                    HStack(spacing: 8) {
+                        if viewModel.enableTimestamps {
+                            SubtitleTimingFieldsView(viewModel: viewModel, index: index)
+                        } else {
+                            Spacer(minLength: 0)
+                        }
+                        SubtitleStructureButtons(viewModel: viewModel, index: index)
+                    }
                 } else {
-                    Button { viewModel.selectSubtitle(at: index) } label: {
+                    Button { edit(index) } label: {
                         (segment.text.isEmpty ? Text("Empty subtitle") : Text(verbatim: segment.text))
                             .multilineTextAlignment(.leading)
                             .frame(maxWidth: .infinity, alignment: .leading)
@@ -284,6 +326,95 @@ private struct SubtitleEditorRow: View {
             .overlay(alignment: .leading) {
                 if selected { Rectangle().fill(Color.accentColor).frame(width: 2) }
             }
+        }
+    }
+}
+
+/// Keep one native text input client for the selected cue. In particular, playback
+/// and review updates must not replace the IME's marked text or move the caret.
+private struct SubtitleCueEditor: NSViewRepresentable {
+    let viewModel: ContentViewModel
+    let index: Int
+    let text: String
+    @Binding var pendingFocus: Int?
+    @Binding var follow: Bool
+
+    func makeCoordinator() -> Coordinator { Coordinator(self) }
+
+    func makeNSView(context: Context) -> NSScrollView {
+        let scroll = NSTextView.scrollableTextView()
+        let field = scroll.documentView as! NSTextView
+        scroll.drawsBackground = false
+        field.drawsBackground = false
+        field.isRichText = false
+        field.allowsUndo = false // The project undo manager also restores word timings.
+        field.font = .preferredFont(forTextStyle: .body, options: [:])
+        field.textColor = .textColor
+        field.string = text
+        field.setAccessibilityIdentifier("transcription.segmentText.\(index)")
+        field.delegate = context.coordinator
+        return scroll
+    }
+
+    func updateNSView(_ scroll: NSScrollView, context: Context) {
+        let field = scroll.documentView as! NSTextView
+        let coordinator = context.coordinator
+        coordinator.editor = self
+        if coordinator.lastText != text {
+            // An external change (Undo, split, replacement) supersedes this input session.
+            field.delegate = nil
+            if field.hasMarkedText() { field.inputContext?.discardMarkedText() }
+            coordinator.composing = false
+            coordinator.lastText = text
+            field.string = text
+            field.delegate = coordinator
+        }
+        guard pendingFocus == index else { return }
+        DispatchQueue.main.async { [weak field] in
+            guard let field, let window = field.window, pendingFocus == index else { return }
+            pendingFocus = nil
+            window.makeFirstResponder(field)
+        }
+    }
+
+    @MainActor
+    final class Coordinator: NSObject, NSTextViewDelegate {
+        var editor: SubtitleCueEditor
+        var lastText: String
+        var composing = false
+
+        init(_ editor: SubtitleCueEditor) {
+            self.editor = editor
+            lastText = editor.text
+        }
+
+        func textDidBeginEditing(_ notification: Notification) {
+            if editor.follow { editor.follow = false }
+        }
+
+        func textDidChange(_ notification: Notification) {
+            guard let field = notification.object as? NSTextView else { return }
+            let value = field.string
+            guard value != lastText else {
+                if !field.hasMarkedText() { composing = false }
+                return
+            }
+            // A retiring field can finish composing after a deletion or a project switch.
+            let model = editor.viewModel
+            let index = editor.index
+            guard model.uiState.isSubtitleEditing,
+                  (model.uiState.focusedSubtitleSegmentIndex ?? 0) == index,
+                  model.transcriptionState.confirmedSegments.indices.contains(index),
+                  model.transcriptionState.confirmedSegments[index].text == lastText else { return }
+            let continuing = composing
+            composing = field.hasMarkedText()
+            lastText = value
+            model.updateTranscriptionSegmentText(at: index, text: value, continuingComposition: continuing)
+        }
+
+        func textDidEndEditing(_ notification: Notification) {
+            textDidChange(notification)
+            composing = false
         }
     }
 }
@@ -411,6 +542,59 @@ private struct SubtitleIssueBadge: View {
     }
 }
 
+private struct SubtitleStructureButtons: View {
+    @ObservedObject var viewModel: ContentViewModel
+    let index: Int
+
+    var body: some View {
+        ViewThatFits(in: .horizontal) {
+            buttons.fixedSize()
+            buttons.labelStyle(.iconOnly).fixedSize()
+        }
+        .controlSize(.small)
+        .buttonStyle(.borderless)
+    }
+
+    private var buttons: some View {
+        HStack(spacing: 12) {
+            Button {
+                NSApp.keyWindow?.makeFirstResponder(nil)
+                viewModel.splitTranscriptionSegment(at: index)
+            } label: {
+                Label("Split", systemImage: "scissors")
+            }
+            .help("Split")
+            .accessibilityIdentifier("transcription.splitSegment.\(index)")
+            Button {
+                NSApp.keyWindow?.makeFirstResponder(nil)
+                viewModel.mergeTranscriptionSegment(at: index, withNext: false)
+            } label: {
+                Label("Merge Previous", systemImage: "arrow.up.to.line")
+            }
+            .disabled(index == 0)
+            .help("Merge Previous")
+            .accessibilityIdentifier("transcription.mergePrevious.\(index)")
+            Button {
+                NSApp.keyWindow?.makeFirstResponder(nil)
+                viewModel.mergeTranscriptionSegment(at: index, withNext: true)
+            } label: {
+                Label("Merge Next", systemImage: "arrow.down.to.line")
+            }
+            .disabled(index >= viewModel.transcriptionState.confirmedSegments.count - 1)
+            .help("Merge Next")
+            .accessibilityIdentifier("transcription.mergeNext.\(index)")
+            Button(role: .destructive) {
+                NSApp.keyWindow?.makeFirstResponder(nil)
+                viewModel.deleteTranscriptionSegment(at: index)
+            } label: {
+                Label("Delete", systemImage: "trash")
+            }
+            .help("Delete")
+            .accessibilityIdentifier("transcription.deleteSegment.\(index)")
+        }
+    }
+}
+
 private struct SubtitleSegmentToolButtons: View {
     @ObservedObject var viewModel: ContentViewModel
     let index: Int
@@ -439,28 +623,12 @@ private struct SubtitleSegmentToolButtons: View {
                 }
             }
             Divider()
-            Button("Merge Previous") {
-                viewModel.mergeTranscriptionSegment(at: index, withNext: false)
-            }
-            .disabled(index == 0)
-            Button("Split") {
-                viewModel.splitTranscriptionSegment(at: index)
-            }
-            .accessibilityIdentifier("transcription.splitSegment.\(index)")
             Button("Split at Speaker Changes") {
                 viewModel.splitAtSpeakerChanges(at: index)
             }
             .disabled(!viewModel.canSplitAtSpeakerChanges(at: index) || viewModel.isSpeakerDiarizationBusy)
             .help("Requires matching word timings and a detected speaker change.")
             .accessibilityIdentifier("transcription.splitSpeakerChanges.\(index)")
-            Button("Merge Next") {
-                viewModel.mergeTranscriptionSegment(at: index, withNext: true)
-            }
-            .disabled(index >= viewModel.transcriptionState.confirmedSegments.count - 1)
-            Divider()
-            Button("Delete", role: .destructive) {
-                viewModel.deleteTranscriptionSegment(at: index)
-            }
         } label: {
             Label("Edit Subtitles", systemImage: "ellipsis")
                 .labelStyle(.iconOnly)
@@ -798,6 +966,7 @@ private struct SpeakerAssignmentMenu: View {
 private struct SubtitleReviewPanel: View {
     @ObservedObject var viewModel: ContentViewModel
     let forExport: Bool
+    @Binding var saveAfterReview: Bool
     @State private var selectedID: String?
 
     private func focus(_ issue: SubtitleQualityIssue) {
@@ -826,7 +995,7 @@ private struct SubtitleReviewPanel: View {
             }
             if forExport {
                 ScrollView { ExportOptionsView(viewModel: viewModel) }
-                    .frame(height: 300)
+                    .frame(maxHeight: 264)
             }
             HStack(spacing: 4) {
                 Picker("Subtitle Review Filter", selection: $viewModel.uiState.subtitleIssueFilter) {
@@ -881,6 +1050,7 @@ private struct SubtitleReviewPanel: View {
             HStack {
                 if forExport {
                     Button("Cancel", role: .cancel) { viewModel.uiState.showSubtitleReview = false }
+                        .keyboardShortcut(.cancelAction)
                         .accessibilityIdentifier("subtitleReview.cancelButton")
                 }
                 QuickFixButton(viewModel: viewModel)
@@ -893,16 +1063,11 @@ private struct SubtitleReviewPanel: View {
                             .foregroundStyle(.red)
                             .accessibilityIdentifier("subtitleReview.blockingMessage")
                     }
-                    Button {
+                    Button("Export Subtitle") {
+                        saveAfterReview = true
                         viewModel.uiState.showSubtitleReview = false
-                        Task {
-                            await viewModel.exportTranscription(skipQualityReview: true)
-                        }
-                    } label: {
-                        Text(allIssues.isEmpty && !viewModel.exportPreviewHasWarnings
-                             ? LocalizedStringKey("Export Subtitle") : LocalizedStringKey("Export Anyway"))
                     }
-                    .disabled(hasBlockingIssues || viewModel.exportPreviewBlocksExport || viewModel.isSpeakerDiarizationBusy)
+                    .disabled(viewModel.exportPreviewBlocksExport)
                     .accessibilityIdentifier("subtitleReview.exportAnywayButton")
                     .buttonStyle(.borderedProminent)
                 }
@@ -920,8 +1085,10 @@ private struct SubtitleReviewPanel: View {
                     Text("Segment \(issue.segmentIndex + 1)").font(.caption).foregroundStyle(.secondary)
                     if viewModel.transcriptionState.confirmedSegments.indices.contains(issue.segmentIndex) {
                         let cue = viewModel.transcriptionState.confirmedSegments[issue.segmentIndex]
-                        Text(TimeInterval(cue.start).formatTimeRange(to: TimeInterval(cue.end)))
-                            .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        if abs(cue.start) <= Float(Int32.max), abs(cue.end) <= Float(Int32.max) {
+                            Text(TimeInterval(cue.start).formatTimeRange(to: TimeInterval(cue.end)))
+                                .font(.caption.monospacedDigit()).foregroundStyle(.secondary)
+                        }
                     }
                     Text(LocalizedStringKey(issue.message)).font(.subheadline.weight(.medium))
                     Text(LocalizedStringKey(issue.suggestion)).font(.caption).foregroundStyle(.secondary)

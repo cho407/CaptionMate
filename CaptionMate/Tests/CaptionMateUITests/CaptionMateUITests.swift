@@ -61,7 +61,11 @@ extension XCUIApplication {
         activate()
     }
 
-    func typeCommandKey(_ key: String) throws {
+    func typeCommandKey(_ key: String, modifiers: XCUIElement.KeyModifierFlags = .command) throws {
+        try withASCIIInput { typeKey(key, modifierFlags: modifiers) }
+    }
+
+    func withASCIIInput(_ action: () -> Void) throws {
         // XCTest maps characters through the current input method, not physical keys.
         let original = try XCTUnwrap(TISCopyCurrentKeyboardInputSource()?.takeRetainedValue())
         let ascii = try XCTUnwrap(TISCopyCurrentASCIICapableKeyboardInputSource()?.takeRetainedValue())
@@ -70,7 +74,7 @@ extension XCUIApplication {
             throw NSError(domain: "CaptionMateUITest.KeyboardInputSource", code: Int(status))
         }
         defer { XCTAssertEqual(TISSelectInputSource(original), noErr) }
-        typeKey(key, modifierFlags: .command)
+        action()
     }
 }
 
@@ -285,9 +289,45 @@ final class InteractionTests: XCTestCase {
                 .waitForExistence(timeout: 3.0),
             "화자분리 모델의 오프라인 용도 설명이 표시되어야 합니다"
         )
+        let action = app.element("modelManager.speakerModelActionButton")
+        XCTAssertTrue(action.waitForExistence(timeout: 3))
+        action.click()
+        let confirmation = app.element("modelManager.confirmSpeakerDownload")
+        XCTAssertTrue(confirmation.waitForExistence(timeout: 3))
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(confirmation.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(action.isEnabled)
+        XCTAssertFalse(app.element("modelManager.cancelSpeakerDownload").exists)
 
         // 닫기
         app.typeKey(.escape, modifierFlags: [])
+    }
+
+    @MainActor
+    func testStudioLinkToLocalFile() throws {
+        app.menuBarItem(matchingTitles: ["File", "파일"]).click()
+        app.menuItem(matchingTitles: ["Import from YouTube Studio…", "YouTube Studio에서 가져오기…"]).click()
+        let link = app.element("studio.videoLink")
+        XCTAssertTrue(link.waitForExistence(timeout: 3))
+        let open = app.element("studio.openSubtitles")
+        XCTAssertFalse(open.isEnabled)
+        link.click()
+        let address = "https://youtu.be/abcdefghijk"
+        try app.withASCIIInput { link.typeText(address) }
+        XCTAssertEqual(link.value as? String, address)
+        XCTAssertTrue(open.wait(for: \.isEnabled, toEqual: true, timeout: 3))
+        let attachment = XCTAttachment(screenshot: app.windows.firstMatch.screenshot())
+        attachment.name = "Studio import instructions"
+        attachment.lifetime = .keepAlways
+        add(attachment)
+        app.element("studio.chooseFile").click()
+        XCTAssertTrue(link.waitForNonExistence(timeout: 3))
+        let cancel = app.buttons["CancelButton"]
+        XCTAssertTrue(cancel.waitForExistence(timeout: 8))
+        XCTAssertTrue(cancel.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(cancel.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(app.buttons["Import File"].wait(for: \.isHittable, toEqual: true, timeout: 5))
     }
 
     @MainActor
@@ -499,18 +539,23 @@ final class SpeakerDiarizationUXTests: XCTestCase {
         let speakerEditor = app.element("speakerEditor.container")
         XCTAssertFalse(speakerEditor.exists, "완료 화면에서는 상세 편집기가 숨겨져야 합니다")
 
-        editButton.click()
+        let firstPhrase = app.element("transcription.completedText.0")
+        firstPhrase.click()
 
         XCTAssertTrue(speakerEditor.waitForExistence(timeout: 5.0), "화자 편집기가 표시되어야 합니다")
         let applyButton = app.element("transcription.applyEditsButton")
         XCTAssertTrue(applyButton.waitForExistence(timeout: 3.0), "적용하기 버튼이 표시되어야 합니다")
         let segmentText = app.element("transcription.segmentText.0")
         let originalText = try XCTUnwrap(segmentText.value as? String)
+        // No click in the field: the transcript click itself must route keyboard input.
+        app.typeText("X")
+        XCTAssertNotEqual(segmentText.value as? String, originalText)
+        try app.typeCommandKey("z")
+        XCTAssertEqual(segmentText.value as? String, originalText)
         let editorScreenshot = XCTAttachment(screenshot: app.windows.firstMatch.screenshot())
         editorScreenshot.name = "Subtitle editor before structural edits"
         editorScreenshot.lifetime = .keepAlways
         add(editorScreenshot)
-        app.element("transcription.segmentTools.0").click()
         app.element("transcription.splitSegment.0").click()
         XCTAssertNotEqual(segmentText.value as? String, originalText)
         let undoButton = app.element("transcription.undoButton")
@@ -523,8 +568,12 @@ final class SpeakerDiarizationUXTests: XCTestCase {
             object: nil
         )
         let keyboardUndoResult = XCTWaiter.wait(for: [keyboardUndoFinished], timeout: 3.0)
-        XCTAssertEqual(keyboardUndoResult, .completed)
+        XCTAssertEqual(keyboardUndoResult, .completed, "After undo: \(String(describing: segmentText.value))")
         app.element("transcription.redoButton").click()
+        XCTAssertNotEqual(segmentText.value as? String, originalText)
+        undoButton.click()
+        XCTAssertEqual(segmentText.value as? String, originalText)
+        app.element("transcription.deleteSegment.0").click()
         XCTAssertNotEqual(segmentText.value as? String, originalText)
         undoButton.click()
         XCTAssertEqual(segmentText.value as? String, originalText)
@@ -550,6 +599,8 @@ final class SpeakerDiarizationUXTests: XCTestCase {
         let speakerEditor = app.element("speakerEditor.container")
         XCTAssertTrue(speakerEditor.waitForExistence(timeout: 5.0), "화자 편집기가 표시되어야 합니다")
 
+        app.activate()
+        XCTAssertTrue(speakerEditor.wait(for: \.isHittable, toEqual: true, timeout: 5))
         speakerEditor.click()
         let speakerOneNameField = app.element("speakerEditor.nameField.0")
         XCTAssertTrue(speakerOneNameField.waitForExistence(timeout: 3.0))
@@ -561,7 +612,24 @@ final class SpeakerDiarizationUXTests: XCTestCase {
         exportButton.click()
 
         let reviewSheet = app.element("subtitleReview.sheet")
-        XCTAssertTrue(reviewSheet.waitForExistence(timeout: 5.0), "Export 전 review 시트가 열려야 합니다")
+        let accessory = app.element("transcription.exportAccessory")
+        XCTAssertTrue(accessory.waitForExistence(timeout: 5))
+        XCTAssertFalse(reviewSheet.exists)
+        let picker = app.element("subtitleReview.formatPicker")
+        picker.click()
+        app.menuItems["FCPXML"].click()
+        XCTAssertTrue(app.element("subtitleReview.frameRateField").waitForExistence(timeout: 3))
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(accessory.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(exportButton.wait(for: \.isEnabled, toEqual: true, timeout: 3))
+        try app.typeCommandKey("e", modifiers: [.command, .shift])
+        XCTAssertTrue(accessory.waitForExistence(timeout: 5))
+        XCTAssertFalse(app.element("subtitleReview.frameRateField").exists)
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(accessory.waitForNonExistence(timeout: 5))
+
+        app.element("transcription.exportPreviewButton").click()
+        XCTAssertTrue(reviewSheet.waitForExistence(timeout: 5.0), "미리보기에서 검수 시트가 열려야 합니다")
         XCTAssertTrue(app.element("subtitleReview.quickFixButton").waitForExistence(timeout: 3.0))
         XCTAssertTrue(app.element("subtitleReview.previewText").waitForExistence(timeout: 3.0))
         XCTAssertTrue(app.element("subtitleReview.exportAnywayButton").isEnabled)
@@ -585,13 +653,10 @@ final class SpeakerDiarizationUXTests: XCTestCase {
         )
         XCTAssertEqual(XCTWaiter.wait(for: [exportReady], timeout: 3.0), .completed)
         app.element("subtitleReview.exportAnywayButton").click()
-        let savePanelOpened = XCTNSPredicateExpectation(
-            predicate: NSPredicate { [app] _, _ in
-                !reviewSheet.exists && (app!.dialogs.firstMatch.exists || app!.sheets.firstMatch.exists)
-            },
-            object: nil
-        )
-        XCTAssertEqual(XCTWaiter.wait(for: [savePanelOpened], timeout: 5.0), .completed)
+        XCTAssertTrue(reviewSheet.waitForNonExistence(timeout: 5))
+        XCTAssertTrue(accessory.waitForExistence(timeout: 8))
+        XCTAssertTrue(app.dialogs.firstMatch.exists || app.sheets.firstMatch.exists)
+        XCTAssertTrue((picker.value as? String)?.contains("JSON") == true)
         app.typeKey(.escape, modifierFlags: [])
         let savePanelClosed = XCTNSPredicateExpectation(
             predicate: NSPredicate { [app] _, _ in

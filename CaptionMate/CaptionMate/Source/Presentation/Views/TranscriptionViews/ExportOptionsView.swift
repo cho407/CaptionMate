@@ -14,10 +14,111 @@
 //  limitations under the License.
 //
 
+import AppKit
 import SwiftUI
+import UniformTypeIdentifiers
+
+extension NSWindow {
+    // SwiftUI can signal dismissal before AppKit detaches the previous sheet.
+    func waitForSheetDismissal() async {
+        guard attachedSheet != nil else { return }
+        for await _ in NotificationCenter.default.notifications(named: NSWindow.didEndSheetNotification, object: self) {
+            break
+        }
+    }
+}
+
+@MainActor
+final class SubtitleSavePanel: NSObject, NSOpenSavePanelDelegate {
+    private let viewModel: ContentViewModel
+    private let panel = NSSavePanel()
+    private let bundle: Bundle
+
+    init(viewModel: ContentViewModel) {
+        self.viewModel = viewModel
+        let language = viewModel.appLanguage == "en-US" ? "en" : viewModel.appLanguage
+        bundle = Bundle.main.path(forResource: language, ofType: "lproj")
+            .flatMap(Bundle.init(path:)) ?? .main
+        super.init()
+    }
+
+    func destination(defaultFileName: String) async -> URL? {
+        let format = viewModel.exportOptions.format
+        panel.title = text("Export Subtitle")
+        panel.prompt = text("Save")
+        panel.showsTagField = false
+        panel.showsContentTypes = false
+        panel.allowsOtherFileTypes = false
+        panel.canSelectHiddenExtension = false
+        panel.isExtensionHidden = false
+        panel.allowedContentTypes = [format.utType]
+        let name = defaultFileName.isEmpty ? text("Export Subtitle") : defaultFileName
+        panel.nameFieldStringValue = ExportService.fileName(name, for: format)
+        panel.delegate = self
+
+        let content = ExportOptionsView(viewModel: viewModel, formatChanged: { [weak panel] format in
+            // The filename field is configuration-only. AppKit updates its extension for the new type.
+            let type = format.utType
+            panel?.allowedContentTypes = [type]
+            panel?.currentContentType = type
+        })
+        .environment(\.locale, Locale(identifier: viewModel.appLanguage))
+        .preferredColorScheme(viewModel.appTheme.colorScheme)
+        .frame(width: 392)
+        .fixedSize(horizontal: false, vertical: true)
+        .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { [weak panel] height in
+            // NSSavePanel tracks its accessory's frame, not SwiftUI's intrinsic content size.
+            guard let view = panel?.accessoryView, view.frame.height != height else { return }
+            view.setFrameSize(NSSize(width: view.frame.width, height: height))
+        }
+        let accessory = NSHostingView(rootView: content)
+        accessory.setFrameSize(accessory.fittingSize)
+        panel.accessoryView = accessory
+        defer {
+            panel.accessoryView = nil
+            panel.delegate = nil
+        }
+
+        let response: NSApplication.ModalResponse
+        if let window = NSApp.mainWindow {
+            await window.waitForSheetDismissal()
+            guard window.isVisible else { return nil }
+            response = await panel.beginSheetModal(for: window)
+        } else {
+            response = panel.runModal()
+        }
+        return response == .OK ? panel.url : nil
+    }
+
+    // Normalize the extension before AppKit asks about replacing an existing file, never afterwards.
+    func panel(_ sender: Any, userEnteredFilename filename: String, confirmed: Bool) -> String? {
+        confirmed ? ExportService.fileName(filename, for: viewModel.exportOptions.format) : filename
+    }
+
+    func panel(_ sender: Any, validate url: URL) throws {
+        let options = viewModel.exportOptions
+        guard options.frameRateIsValid else {
+            throw CocoaError(.fileWriteUnknown, userInfo: [
+                NSLocalizedDescriptionKey: text("Frame rate must be between 1 and 240."),
+            ])
+        }
+        do {
+            try ExportService.validateDestination(url, format: options.format)
+        } catch {
+            throw CocoaError(.fileWriteInvalidFileName, userInfo: [
+                NSLocalizedDescriptionKey: text("Choose a different file name."),
+            ])
+        }
+    }
+
+    private func text(_ key: String) -> String {
+        bundle.localizedString(forKey: key, value: key, table: "Localizable")
+    }
+}
 
 struct ExportOptionsView: View {
     @ObservedObject var viewModel: ContentViewModel
+    var formatChanged: ((SubtitleFileType) -> Void)?
     @Environment(\.locale) private var locale
     @State private var frameRateDraft: String?
     @State private var position = 0
@@ -26,19 +127,43 @@ struct ExportOptionsView: View {
     var body: some View {
         let request = viewModel.exportRequest
         let preview = viewModel.currentExportPreview
-        GroupBox {
-            HStack(alignment: .top, spacing: 16) {
-                options(hasSpeakers: preview?.hasAssignedSpeakers == true)
-                    .frame(width: 320)
-                Divider()
-                previewPanel(preview)
-                    .frame(maxWidth: .infinity, alignment: .leading)
+        Group {
+            if formatChanged != nil {
+                VStack(alignment: .leading, spacing: 8) {
+                    formatPicker
+                    frameRateField
+                    DisclosureGroup("More options") {
+                        options.padding(.top, 4)
+                    }
+                    .accessibilityIdentifier("transcription.exportOptionsDisclosure")
+                    saveStatus(preview)
+                        .font(.caption)
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+                .padding(.vertical, 8)
+                .accessibilityElement(children: .contain)
+                .accessibilityIdentifier("transcription.exportAccessory")
+            } else {
+                GroupBox {
+                    HStack(alignment: .top, spacing: 16) {
+                        VStack(alignment: .leading, spacing: 8) {
+                            formatPicker
+                            frameRateField
+                            options
+                        }
+                        .frame(width: 320)
+                        Divider()
+                        previewPanel(preview)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
+                    .padding(8)
+                }
             }
-            .padding(8)
         }
         .task(id: request) {
             await viewModel.prepareExportPreview(for: request)
-            guard !Task.isCancelled, let plan = viewModel.currentExportPreview, !plan.cues.isEmpty else { return }
+            guard formatChanged == nil, !Task.isCancelled,
+                  let plan = viewModel.currentExportPreview, !plan.cues.isEmpty else { return }
             // Retain the same source caption when switching between segments and individual words.
             let index = min(position, plan.cues.count - 1)
             if let selectedSource, plan.cues[index].source != selectedSource,
@@ -48,33 +173,65 @@ struct ExportOptionsView: View {
                 select(index, in: plan)
             }
         }
-        .onDisappear { viewModel.clearExportPreview() }
     }
 
-    private func options(hasSpeakers: Bool) -> some View {
-        VStack(alignment: .leading, spacing: 8) {
-            LabeledContent("File Format") {
-                Picker("File Format", selection: $viewModel.selectedExportFileType) {
-                    ForEach(SubtitleFileType.allCases, id: \.self) { format in
-                        Text(verbatim: format.rawValue.uppercased()).tag(format)
-                    }
+    private var formatPicker: some View {
+        LabeledContent("File Format") {
+            Picker("File Format", selection: Binding(
+                get: { viewModel.exportOptions.format },
+                set: { format in
+                    guard viewModel.exportOptions.format != format else { return }
+                    frameRateDraft = nil
+                    viewModel.exportOptions.chooseFormat(format)
+                    formatChanged?(format)
                 }
-                .labelsHidden()
-                .frame(width: 176)
-                .accessibilityIdentifier("subtitleReview.formatPicker")
-                .onChange(of: viewModel.selectedExportFileType) { _, _ in resetFrameRateDraft() }
+            )) {
+                ForEach(SubtitleFileType.allCases, id: \.self) { format in
+                    Text(verbatim: format.rawValue.uppercased()).tag(format)
+                }
             }
-            if viewModel.selectedExportFileType.supportsCaptionLayout {
+            .labelsHidden()
+            .frame(width: 176)
+            .accessibilityIdentifier("subtitleReview.formatPicker")
+        }
+    }
+
+    @ViewBuilder
+    private var frameRateField: some View {
+        if viewModel.exportOptions.format == .fcpxml {
+            LabeledContent("Frame Rate (fps)") {
+                TextField("Frame Rate (fps)", text: Binding(
+                    get: {
+                        frameRateDraft ?? viewModel.exportOptions.frameRate.formatted(
+                            SubtitleExportOptions.rateStyle(locale: locale)
+                        )
+                    },
+                    set: { text in
+                        frameRateDraft = text
+                        viewModel.exportOptions.editFrameRate(text, locale: locale)
+                    }
+                ))
+                .multilineTextAlignment(.trailing)
+                .monospacedDigit()
+                .frame(width: 96)
+                .accessibilityIdentifier("subtitleReview.frameRateField")
+            }
+        }
+    }
+
+    private var options: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            if viewModel.exportOptions.format.supportsCaptionLayout {
                 LabeledContent("Export Preset") {
                     Picker("Export Preset", selection: Binding(
-                        get: { viewModel.selectedExportPreset },
-                        set: {
-                            resetFrameRateDraft()
-                            viewModel.selectedExportPreset = $0
-                            viewModel.applySelectedExportPreset(showMessage: false)
+                        get: { viewModel.exportOptions.visiblePreset },
+                        set: { preset in
+                            guard preset != viewModel.exportOptions.visiblePreset else { return }
+                            frameRateDraft = nil
+                            viewModel.exportOptions.visiblePreset = preset
                         }
                     )) {
-                        ForEach(SubtitleExportPreset.allCases) { preset in
+                        ForEach(SubtitleExportOptions.visiblePresets) { preset in
                             Text(preset.displayNameKey).tag(preset)
                         }
                     }
@@ -82,64 +239,69 @@ struct ExportOptionsView: View {
                     .frame(width: 176)
                     .accessibilityIdentifier("subtitleReview.presetPicker")
                 }
-                let preset = viewModel.selectedExportPreset
+                let preset = viewModel.exportOptions.preset
                 Text("Up to \(preset.maxLineLength) characters per line · \(preset.maxLines) lines")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .fixedSize(horizontal: false, vertical: true)
                     .accessibilityIdentifier("subtitleReview.presetLimits")
-                LabeledContent("Caption unit") {
-                    Picker("Caption unit", selection: $viewModel.enableWordTimestamp) {
-                        Text("Segments").tag(false)
-                        Text("Words").tag(true)
+                if viewModel.exportPreview?.hasWordTimings == true {
+                    LabeledContent("Caption unit") {
+                        Picker("Caption unit", selection: $viewModel.exportOptions.wordOutput) {
+                            Text("Sentences").tag(false)
+                            Text("Words").tag(true)
+                        }
+                        .pickerStyle(.segmented)
+                        .labelsHidden()
+                        .frame(width: 176)
+                        .accessibilityIdentifier("subtitleReview.captionUnitPicker")
                     }
-                    .pickerStyle(.segmented)
-                    .labelsHidden()
-                    .frame(width: 176)
-                    .accessibilityIdentifier("subtitleReview.captionUnitPicker")
                 }
             }
-            if viewModel.selectedExportFileType == .fcpxml {
-                LabeledContent("Frame Rate (fps)") {
-                    TextField("Frame Rate (fps)", text: frameRateText)
-                        .multilineTextAlignment(.trailing)
-                        .monospacedDigit()
-                        .frame(width: 96)
-                        .accessibilityIdentifier("subtitleReview.frameRateField")
-                }
+            if viewModel.exportPreview?.hasAssignedSpeakers == true {
+                Toggle("Export Speaker Labels", isOn: $viewModel.exportOptions.includeLabels)
+                    .accessibilityIdentifier("transcription.exportSpeakerLabelsToggle")
             }
-            Toggle("Export Speaker Labels", isOn: $viewModel.includeSpeakerLabelsInExport)
-                .disabled(!hasSpeakers)
-                .accessibilityIdentifier("transcription.exportSpeakerLabelsToggle")
-            Toggle("Show in Finder after export", isOn: $viewModel.revealExportInFinder)
+            Toggle("Show in Finder after export", isOn: $viewModel.exportOptions.revealInFinder)
                 .accessibilityIdentifier("subtitleReview.revealInFinder")
-        }
-    }
-
-    /// Never persist a partial or invalid edit, or silently export with the old valid rate.
-    private var frameRateText: Binding<String> {
-        let style = FloatingPointFormatStyle<Double>.number.locale(locale)
-            .grouping(.never).precision(.fractionLength(0 ... 3))
-        return Binding {
-            frameRateDraft ?? viewModel.frameRate.formatted(style)
-        } set: { text in
-            frameRateDraft = text
-            let parts = text.components(separatedBy: locale.decimalSeparator ?? ".")
-            guard parts.count <= 2, parts.allSatisfy({ $0.allSatisfy(\.isWholeNumber) }),
-                  parts.count == 1 || parts[1].count <= 3,
-                  let value = try? Double(text, format: style, lenient: false),
-                  WriteFCPXML.accepts(frameRate: value) else {
-                viewModel.exportFrameRateInputIsInvalid = true
-                return
+            if formatChanged != nil {
+                Text("Recovery files ending in .captionmate.json are saved beside exported subtitles. Delete them separately in Finder.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
             }
-            viewModel.exportFrameRateInputIsInvalid = false
-            viewModel.frameRate = value
         }
     }
 
-    private func resetFrameRateDraft() {
-        frameRateDraft = nil
-        viewModel.exportFrameRateInputIsInvalid = false
+    @ViewBuilder
+    private func saveStatus(_ preview: SubtitleExportPlan?) -> some View {
+        if !viewModel.exportOptions.frameRateIsValid {
+            Label("Frame rate must be between 1 and 240.", systemImage: "exclamationmark.circle")
+                .foregroundStyle(.red)
+        } else if let preview {
+            if preview.hasBlockingIssues {
+                Label("Adjust the subtitle timing before export.", systemImage: "exclamationmark.circle")
+                    .foregroundStyle(.red)
+            } else if preview.cues.isEmpty {
+                Text("All segments are empty.").foregroundStyle(.secondary)
+            } else {
+                if preview.documentWarningCount > 0 {
+                    Label("\(preview.documentWarningCount) warnings", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.secondary)
+                }
+                if !preview.overflowCues.isEmpty {
+                    Label("Over limit: \(preview.overflowCues.count)", systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.orange)
+                        .accessibilityIdentifier("subtitleReview.layoutWarning")
+                }
+                if preview.hasWordTimings && !preview.fallbackCues.isEmpty {
+                    Label("Segments kept intact without word timings: \(preview.fallbackCues.count)",
+                          systemImage: "exclamationmark.triangle")
+                        .foregroundStyle(.secondary)
+                        .accessibilityIdentifier("subtitleReview.wordFallback")
+                }
+            }
+        }
     }
 
     @ViewBuilder
@@ -160,13 +322,13 @@ struct ExportOptionsView: View {
                     .help("Next caption over the limit")
                     .accessibilityIdentifier("subtitleReview.layoutWarning")
                 } else if let preview, preview.request.format.supportsCaptionLayout,
-                          !preview.cues.isEmpty, !preview.hasInvalidTiming, viewModel.exportFrameRateIsValid {
+                          !preview.cues.isEmpty, !preview.hasInvalidTiming, viewModel.exportOptions.frameRateIsValid {
                     Label("Fits preset", systemImage: "checkmark")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
             }
-            if !viewModel.exportFrameRateIsValid {
+            if !viewModel.exportOptions.frameRateIsValid {
                 Text("Frame rate must be between 1 and 240.")
                     .foregroundStyle(.red)
             } else if let preview {
@@ -175,10 +337,11 @@ struct ExportOptionsView: View {
                         .foregroundStyle(.secondary)
                 } else {
                     let index = min(position, preview.cues.count - 1)
-                    ExportCueView(cue: preview.cues[index], format: preview.request.format, frameRate: viewModel.frameRate)
+                    ExportCueView(cue: preview.cues[index], format: preview.request.format,
+                                  frameRate: viewModel.exportOptions.frameRate)
                         .equatable()
                     navigation(in: preview, at: index)
-                    if !preview.fallbackCues.isEmpty {
+                    if preview.hasWordTimings && !preview.fallbackCues.isEmpty {
                         Button {
                             jump(to: preview.fallbackCues, in: preview)
                         } label: {

@@ -24,6 +24,96 @@ import XCTest
 
 @Suite(.serialized)
 struct MediaTests {
+    @Test("Studio receives only the video ID, not share parameters or fragments", arguments: [
+        "https://www.youtube.com/watch?list=example&v=AbC_d-01234&t=90",
+        "https://m.youtube.com/watch?v=AbC_d-01234#t=11",
+        "https://youtube.com/shorts/AbC_d-01234?feature=share",
+        "  HTTPS://YOUTU.BE/AbC_d-01234?si=private\n",
+        "youtube.com/watch?v=AbC_d-01234",
+        "youtu.be/AbC_d-01234",
+    ])
+    func studioDestination(_ link: String) {
+        #expect(YouTubeStudioLink.subtitlesURL(for: link)?.absoluteString ==
+            "https://studio.youtube.com/video/AbC_d-01234/translations")
+    }
+
+    @Test("Studio rejects untrusted authorities, non-video routes and ambiguous or malformed IDs", arguments: [
+        "http://youtube.com/watch?v=AbC_d-01234",
+        "file://youtu.be/AbC_d-01234",
+        "https://youtube.com.example.org/watch?v=AbC_d-01234",
+        "https://notyoutube.com/watch?v=AbC_d-01234",
+        "https://user@youtube.com/watch?v=AbC_d-01234",
+        "https://youtube.com@evil.test/watch?v=AbC_d-01234",
+        "https://youtu.be:443/AbC_d-01234",
+        "https://%79outube.com/watch?v=AbC_d-01234",
+        "https://ｙoutube.com/watch?v=AbC_d-01234",
+        "https://youtube.com/playlist?list=AbC_d-01234",
+        "https://youtube.com/watch#v=AbC_d-01234",
+        "https://youtube.com/watch?v=AbC_d-01234&v=otherID1234",
+        "https://youtube.com/watch?v=AbC_d-01234&%76=otherID1234",
+        "https://youtube.com/shorts/AbC_d-01234?v=otherID1234",
+        "https://youtube.com/shorts/AbC_d-01234/extra",
+        "https://youtu.be/AbC_d-0123",
+        "https://youtu.be/AbC_d-012345",
+        "https://youtu.be/AbC.d-01234",
+        "https://youtube.com/watch?v=AbC_d-0123%34",
+        "https://youtube.com/watch?v=AbC_d-0123é",
+        "https://youtube.com/watch?v=AbC_d-0123/",
+    ])
+    func invalidStudioDestination(_ link: String) {
+        #expect(YouTubeStudioLink.subtitlesURL(for: link) == nil)
+    }
+
+    @Test("The picker and Finder open a single subtitle file in the editor without preparing media",
+          arguments: ["SRT", "vtt"])
+    @MainActor
+    func subtitleRouting(_ fileExtension: String) async throws {
+        let directory = try makeDirectory()
+        let model = ContentViewModel(projectStore: .init(rootURL: directory))
+        defer { model.prepareForClose(); try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Interview.\(fileExtension)")
+        let text = fileExtension == "SRT"
+            ? "1\n00:00:01,250 --> 00:00:03,000\nInterview cue"
+            : "WEBVTT\n\n00:01.250 --> 00:03.000\nInterview cue"
+        try text.write(to: url, atomically: true, encoding: .utf8)
+        let ready = XCTestExpectation(description: "Subtitle editor opened")
+        let observation = model.$uiState.first { $0.isTranscribingView }.sink { _ in ready.fulfill() }
+        defer { observation.cancel() }
+        if fileExtension == "SRT" {
+            model.importSelectedFiles([url])
+        } else {
+            model.handleDroppedFiles(providers: [fileProvider(url)])
+        }
+        let result = await XCTWaiter.fulfillment(of: [ready], timeout: 5)
+        try #require(result == .completed)
+        #expect(model.transcriptionState.confirmedSegments.first?.text == "Interview cue")
+        #expect(model.transcriptionState.confirmedSegments.first?.start == 1.25)
+        #expect(model.audioState.audioFileName == "Interview")
+        #expect(model.audioState.importedAudioURL == nil)
+        #expect(model.batchQueue.isEmpty)
+    }
+
+    @Test("Mixed selections, multiple subtitles and nonlocal files leave the active batch intact")
+    @MainActor
+    func rejectedImportSelection() throws {
+        let directory = try makeDirectory()
+        let model = ContentViewModel(projectStore: .init(rootURL: directory))
+        defer { model.prepareForClose(); try? FileManager.default.removeItem(at: directory) }
+        let movie = directory.appendingPathComponent("Interview.mp4")
+        let srt = directory.appendingPathComponent("English.srt")
+        let vtt = directory.appendingPathComponent("Korean.vtt")
+        let remote = try #require(URL(string: "https://example.org/English.srt"))
+        let networkFile = try #require(URL(string: "file://example.org/English.srt"))
+        model.setBatchQueue([movie], needsSecurityScopedAccess: false)
+        for urls in [[movie, srt], [vtt, movie], [srt, vtt], [remote], [networkFile]] {
+            model.dismissUserMessage()
+            model.importSelectedFiles(urls)
+            #expect(model.uiState.userMessage?.title == "Import Failed")
+            #expect(model.batchQueue.map(\.url) == [movie])
+            #expect(model.currentBatchIndex == 0)
+        }
+    }
+
     @Test("Movie import restores the adjacent sidecar and reopens from the original, never the scratch file")
     @MainActor
     func movieProjectRoundTrip() async throws {
@@ -131,15 +221,7 @@ struct MediaTests {
         let ready = XCTestExpectation(description: "Dropped audio prepared")
         let observation = model.$audioState.first { $0.sourceAudioURL != nil }.sink { _ in ready.fulfill() }
         defer { observation.cancel() }
-        let providers = [first, second].map { url in
-            let provider = NSItemProvider()
-            provider.registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) { done in
-                done(url.dataRepresentation, nil)
-                return nil
-            }
-            return provider
-        }
-        model.handleDroppedFiles(providers: providers)
+        model.handleDroppedFiles(providers: [fileProvider(first), fileProvider(second)])
         let result = await XCTWaiter.fulfillment(of: [ready], timeout: 5)
         try #require(result == .completed)
         #expect(model.batchQueue.map(\.url) == [first, second])
@@ -148,6 +230,15 @@ struct MediaTests {
         await model.loadBatchItem(at: 1, confirmingChanges: false)
         #expect(model.audioState.sourceAudioURL == second)
         #expect(model.currentBatchIndex == 1)
+    }
+
+    private func fileProvider(_ url: URL) -> NSItemProvider {
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier, visibility: .all) { done in
+            done(url.dataRepresentation, nil)
+            return nil
+        }
+        return provider
     }
 
     private func makeDirectory() throws -> URL {

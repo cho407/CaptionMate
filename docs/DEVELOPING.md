@@ -61,7 +61,8 @@ CaptionMate follows the MVVM (Model-View-ViewModel) pattern:
 ## Key Technologies
 
 - **SwiftUI**: Modern declarative UI framework
-- **WhisperKit**: Apple's Whisper model for speech recognition
+- **CaptionMateKit**: local Swift package for Core ML acoustic inference, media bounds and playback lookup
+- **WhisperKit**: OpenAI Whisper model discovery, tokenization, decoding and alignment
 - **Combine**: Reactive programming framework
 - **SwiftFormat**: Automated code formatting
 
@@ -161,7 +162,8 @@ ASR or diarization accuracy test; use real cached models for runtime smoke check
   SRT, VTT, and FCPXML export copies omit words in segment-output mode; canonical
   editor/recovery words and JSON alignments remain intact. Never let the presence
   of internal word alignments silently choose a different output granularity.
-- Export opens the format/options review from both completed and editing modes.
+- Export opens Save directly from either mode. Preview is optional. Both surfaces
+  share a draft; canceling must leave saved preferences and the document unchanged.
   Caption presets apply only to subtitle formats; frame rate applies only to
   FCPXML. Missing speaker attribution needs manual review or acoustic analysis:
   Quick Fix must not infer identity from adjacent captions.
@@ -200,6 +202,11 @@ ASR or diarization accuracy test; use real cached models for runtime smoke check
   counts are bounded to 1–8 and token limits to 1–the SDK context limit; small
   token limits can truncate output. Hiding timestamps changes presentation,
   not inference. Translation targets English.
+- Validate a compatible MelSpectrogram → AudioEncoder → TextDecoder chain on load.
+  Use existing model precision and device settings. Compare with stock WhisperKit
+  on identical weights, audio, and options before changing the acoustic path.
+  Check raw cues, tokens, and word alignment before removing final-window padding;
+  exported subtitle and word ends must not exceed the decoded sample duration.
 - Keep WhisperKit/SpeakerKit on the pinned Argmax API until replacement engines
   prove model-format, word-timing, cancellation, licensing, and native-runtime
   compatibility. VAD chunk failures must propagate instead of returning a
@@ -270,6 +277,8 @@ See `.github/workflows/Caption-Mate.yml` for details.
   controls. Exercise import-picker opening/cancellation across the UI configuration
   matrix using native [XCUIElement](https://developer.apple.com/documentation/xcuiautomation/xcuielement)
   actions; a window-exists assertion alone does not prove those controls work.
+  Use the built app's localizations and pass both themes to the test app only.
+  Do not switch the desktop appearance or require other apps to respond to XCTest.
 - Project persistence must accept directory URLs with or without a directory hint.
   ID/path traversal validation and existing project JSON limits still apply.
 - Use real local speech/model execution for memory and cancellation measurements,

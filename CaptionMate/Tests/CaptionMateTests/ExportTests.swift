@@ -17,6 +17,7 @@
 @testable import CaptionMate
 import Foundation
 import Testing
+import UniformTypeIdentifiers
 import WhisperKit
 
 struct ExportTests {
@@ -49,6 +50,165 @@ struct ExportTests {
         case let .failure(error): throw error
         case .cancelled: throw CancellationError()
         }
+    }
+
+    @Test("Changing formats replaces only the export extension and preserves dotted file names")
+    func savePanelNames() {
+        let name = "회의 100%20.v2"
+        let srt = ExportService.fileName(name, for: .srt)
+        #expect(srt == "\(name).srt")
+        #expect(ExportService.fileName(srt, for: .fcpxml) == "\(name).fcpxml")
+        #expect(ExportService.fileName("\(name).VTT", for: .txt) == "\(name).txt")
+        #expect(ExportService.fileName(srt, for: .srt) == srt)
+        #expect(SubtitleFileType.fcpxml.utType.preferredFilenameExtension == "fcpxml")
+    }
+
+    @Test("A mismatched save URL cannot overwrite a sibling that wasn't confirmed")
+    func rejectsDifferentWriterDestination() throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let existing = root.appendingPathComponent("Interview.srt")
+        try "Original".write(to: existing, atomically: true, encoding: .utf8)
+        let result = TranscriptionResult(
+            text: "Edited", segments: [.init(start: 0, end: 2, text: "Edited")], language: "en", timings: .init()
+        )
+        let selected = root.appendingPathComponent("Interview.txt")
+        guard case .failure = ExportService.write(result, to: selected, fileType: .srt, frameRate: 30) else {
+            Issue.record("The selected URL must match the writer's destination.")
+            return
+        }
+        #expect(try String(contentsOf: existing, encoding: .utf8) == "Original")
+        #expect(!FileManager.default.fileExists(atPath: selected.path))
+    }
+
+    @Test("A restored YouTube preset keeps its key and custom rate until another layout is selected")
+    func restoredPresetAndFrameRateDraft() {
+        var options = SubtitleExportOptions(
+            format: .fcpxml, preset: .youtube, frameRate: 25, includeLabels: true,
+            wordOutput: false, revealInFinder: false
+        )
+        #expect(options.visiblePreset == .general)
+        #expect(!SubtitleExportOptions.visiblePresets.contains(.youtube))
+        options.visiblePreset = .general
+        #expect(options.preset == .youtube)
+        #expect(options.frameRate == 25)
+
+        let locale = Locale(identifier: "de_DE")
+        options.editFrameRate("23,976", locale: locale)
+        #expect(options.frameRateIsValid)
+        #expect(options.frameRate == 23.976)
+        for text in ["", "0", "241", "29,", "23,9765", "29.97"] {
+            options.editFrameRate(text, locale: locale)
+            #expect(!options.frameRateIsValid)
+            #expect(options.frameRate == 23.976)
+        }
+        options.visiblePreset = .shorts
+        #expect(options.frameRateIsValid)
+        #expect(options.preset == .shorts)
+        #expect(options.frameRate == 30)
+        options.editFrameRate("0", locale: locale)
+        options.chooseFormat(.srt)
+        #expect(options.frameRateIsValid)
+    }
+
+    @Test("Word output requires usable timing, not just stale text, and labels require a real assignment")
+    func availableExportControls() async throws {
+        let word = WordTiming(word: "There", tokens: [0], start: 1, end: 2, probability: 1)
+        let segments = [
+            TranscriptionSegment(start: 0, end: 1, text: " "),
+            TranscriptionSegment(start: 1, end: 2, text: "There", words: [word]),
+        ]
+        let prepared = await request(segments, speaker: "Host").prepare()
+        let plan = try #require(prepared)
+        #expect(plan.hasWordTimings)
+        #expect(!plan.hasAssignedSpeakers)
+        #expect(plan.segments[0].words == nil)
+        #expect(plan.cues[0].text == "There")
+        let changed = [TranscriptionSegment(start: 1, end: 2, text: "Edited", words: [word])]
+        let afterEdit = await request(changed, speaker: "Host").prepare()
+        #expect(afterEdit?.hasWordTimings == false)
+        #expect(afterEdit?.hasAssignedSpeakers == true)
+    }
+
+    @Test("Warnings do not interrupt full-document export, and cancelling drops the draft") @MainActor
+    func exportCurrentEditsWithoutPreflight() async {
+        let viewModel = ContentViewModel()
+        let first = TranscriptionSegment(start: 0, end: 0.2, text: "First")
+        let last = TranscriptionSegment(start: 1, end: 3, text: "Corrected")
+        viewModel.transcriptionResult = .init(text: "Old", segments: [first], language: "en", timings: .init())
+        viewModel.transcriptionState.confirmedSegments = [first, last]
+        viewModel.uiState.focusedSubtitleSegmentIndex = 1
+        viewModel.refreshSubtitleQualityIssues()
+        let stored = viewModel.exportOptions
+        var draft = stored
+        draft.chooseFormat(.srt)
+        draft.visiblePreset = stored.preset == .shorts ? .general : .shorts
+        draft.includeLabels.toggle()
+        draft.wordOutput.toggle()
+        viewModel.exportOptions = draft
+        #expect(viewModel.selectedExportPreset == stored.preset)
+        #expect(viewModel.includeSpeakerLabelsInExport == stored.includeLabels)
+        #expect(viewModel.enableWordTimestamp == stored.wordOutput)
+
+        let message = viewModel.uiState.userMessage
+        var exported: [String] = []
+        await viewModel.exportTranscription { output, _, _ in
+            exported = output.segments.map(\.text)
+            return .cancelled
+        }
+        #expect(exported == ["First", "Corrected"])
+        #expect(!viewModel.uiState.showSubtitleReview)
+        #expect(viewModel.uiState.userMessage == message)
+        #expect(!viewModel.isExporting)
+        #expect(viewModel.transcriptionState.confirmedSegments == [first, last])
+        #expect(viewModel.exportOptions.preset == viewModel.selectedExportPreset)
+        #expect(viewModel.exportOptions.includeLabels == viewModel.includeSpeakerLabelsInExport)
+        #expect(viewModel.exportOptions.wordOutput == viewModel.enableWordTimestamp)
+    }
+
+    @Test("Save writes the draft settings to recovery while retaining the original words") @MainActor
+    func recoveryMatchesSaveDraft() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("Interview.fcpxml")
+        let viewModel = ContentViewModel()
+        let words = [WordTiming(word: "Edited", tokens: [0], start: 0, end: 1, probability: 1)]
+        let segments = [TranscriptionSegment(start: 0, end: 1, text: "Edited", words: words)]
+        viewModel.transcriptionResult = .init(text: "Edited", segments: segments, language: "en", timings: .init())
+        viewModel.transcriptionState.confirmedSegments = segments
+        viewModel.exportOptions = SubtitleExportOptions(
+            format: .fcpxml, preset: .youtube, frameRate: 23.976, includeLabels: false,
+            wordOutput: false, revealInFinder: false
+        )
+        await viewModel.exportTranscription { output, _, rate in
+            #expect(output.segments.first?.words == nil)
+            return ExportService.write(output, to: file, fileType: .fcpxml, frameRate: rate)
+        }
+        let recovered = try #require(try CaptionMateSidecarService.readIfPresent(nextToMediaURL: file))
+        #expect(recovered.segments.first?.words == words)
+        #expect(recovered.exportSettings.selectedExportPreset == "youtube")
+        #expect(recovered.exportSettings.frameRate == 23.976)
+        #expect(!recovered.exportSettings.includeSpeakerLabelsInExport)
+    }
+
+    @Test("Direct export rejects unrepresentable timing even without an open review") @MainActor
+    func directSaveRejectsInvalidTiming() async {
+        let viewModel = ContentViewModel()
+        let segments = [
+            TranscriptionSegment(start: 0, end: 0.0001, text: "Too short for SRT"),
+            TranscriptionSegment(start: 2, end: 5, text: "Valid"),
+        ]
+        viewModel.transcriptionResult = .init(text: "Original", segments: segments, language: "en", timings: .init())
+        viewModel.transcriptionState.confirmedSegments = segments
+        viewModel.exportOptions.chooseFormat(.srt)
+        await viewModel.exportTranscription { _, _, _ in
+            Issue.record("No partial document should reach the writer.")
+            return .cancelled
+        }
+        #expect(viewModel.uiState.userMessage?.kind == .error)
+        #expect(!viewModel.isExporting)
     }
 
     @Test("Preview navigates precisely the captions emitted by the selected writer", arguments: SubtitleFileType.allCases)

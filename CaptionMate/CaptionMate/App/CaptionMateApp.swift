@@ -22,8 +22,6 @@
 //
 
 import SwiftUI
-
-import UniformTypeIdentifiers
 #if os(macOS)
 import AppKit
 #endif
@@ -33,7 +31,7 @@ struct CaptionMateApp: App {
     @NSApplicationDelegateAdaptor(ProjectCloseGuard.self) private var projectCloseGuard
     @StateObject var contentViewModel: ContentViewModel = .init()
     @State private var showLegalInfo = false
-    @State private var openSubtitles = false
+    @State private var showStudioImport = false
 
     var body: some Scene {
         Window("CaptionMate", id: "main") {
@@ -55,12 +53,13 @@ struct CaptionMateApp: App {
                 .onChange(of: contentViewModel.appLanguage) { _, _ in
                     refreshMenuBarLocalization()
                 }
-                .fileImporter(isPresented: $openSubtitles, allowedContentTypes: [
-                    SubtitleFileType.srt.utType, SubtitleFileType.vtt.utType,
-                ]) { result in
-                    if case let .success(url) = result {
-                        Task { await contentViewModel.importSubtitles(from: url) }
+                .sheet(isPresented: $showStudioImport) {
+                    YouTubeStudioImportView {
+                        guard let window = NSApp.mainWindow else { return }
+                        showStudioImport = false
+                        contentViewModel.presentImportPanel(on: window, subtitlesOnly: false)
                     }
+                    .environment(\.locale, Locale(identifier: contentViewModel.appLanguage))
                 }
                 .sheet(isPresented: $showLegalInfo) {
                     LegalView()
@@ -70,13 +69,14 @@ struct CaptionMateApp: App {
         .environment(\.locale, Locale(identifier: contentViewModel.appLanguage))
         .commands {
             CommandGroup(after: .newItem) {
-                let importBusy = !contentViewModel.canChangeModel || contentViewModel.isExporting ||
-                    contentViewModel.uiState.isFilePickerPresented || openSubtitles
+                let importBusy = !contentViewModel.canImportFiles || showStudioImport
                 Button(localizedMenuBarText("Import File")) { contentViewModel.selectFile() }
                     .keyboardShortcut("o", modifiers: .command)
                     .disabled(importBusy)
-                Button(localizedMenuBarText("Open Subtitles…")) { openSubtitles = true }
+                Button(localizedMenuBarText("Open Subtitles…")) { contentViewModel.selectFile(subtitlesOnly: true) }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
+                    .disabled(importBusy)
+                Button(localizedMenuBarText("Import from YouTube Studio…")) { showStudioImport = true }
                     .disabled(importBusy)
             }
             CommandGroup(replacing: .saveItem) {
@@ -86,6 +86,11 @@ struct CaptionMateApp: App {
                 .keyboardShortcut("s", modifiers: .command)
                 .disabled(!contentViewModel.canSaveCurrentProject || contentViewModel.isBatchTranscribing ||
                     contentViewModel.projectLibraryState.isSaving)
+                Button(localizedMenuBarText("Export Subtitle")) {
+                    Task { await contentViewModel.exportTranscription() }
+                }
+                .keyboardShortcut("e", modifiers: [.command, .shift])
+                .disabled(!contentViewModel.uiState.isTranscribingView || !contentViewModel.canExportTranscription)
             }
 
             CommandMenu(localizedMenuBarText("Shortcuts")) {
@@ -194,9 +199,8 @@ struct CaptionMateApp: App {
                 height: height
             )
 
-            NSApplication.shared.windows
-                .first { $0.isVisible && $0.contentView != nil }?
-                .setFrame(frame, display: true)
+            let window = NSApp.mainWindow ?? NSApp.windows.first { $0.isVisible && $0.canBecomeMain }
+            window?.setFrame(frame, display: true)
         }
 #endif
     }
@@ -283,7 +287,7 @@ private enum MenuBarLocalization {
             )
         }
 
-        for key in ["legal_information", "Save Project"] {
+        for key in ["legal_information", "Save Project", "Export Subtitle", "Import File", "Open Subtitles…", "Import from YouTube Studio…"] {
             if let item = findItem(in: mainMenu, titles: localizedTitles(for: key)) {
                 item.title = text(key, language: language)
             }

@@ -33,6 +33,35 @@ enum ModelCatalogServiceError: LocalizedError, Equatable {
 }
 
 enum ModelCatalogService {
+    enum Quality: String {
+        case fast = "Fast"
+        case balanced = "Balanced"
+        case accurate = "High Accuracy"
+    }
+
+    // The September 2024 checkpoint is OpenAI Turbo. Argmax's older `_turbo`
+    // suffix alone denotes a different optimization of the full decoder.
+    static func supportsTranslation(_ model: String) -> Bool {
+        model.hasPrefix("openai_whisper-") && !model.contains(".en") && !model.contains("v20240930")
+    }
+
+    static func qualityChoices(available: [String], recommended: String, translating: Bool)
+        -> [(quality: Quality, model: String)] {
+        var choices: [(quality: Quality, model: String)] = []
+        func add(_ quality: Quality, _ candidates: [String]) {
+            for model in candidates where available.contains(model) && model.hasPrefix("openai_whisper-") &&
+                !model.contains(".en") && (!translating || supportsTranslation(model)) &&
+                !choices.contains(where: { $0.model == model }) {
+                choices.append((quality, model))
+                return
+            }
+        }
+        add(.balanced, [recommended, "openai_whisper-large-v3-v20240930_626MB", "openai_whisper-small"])
+        add(.fast, ["openai_whisper-base", "openai_whisper-tiny"])
+        add(.accurate, ["openai_whisper-large-v3", "openai_whisper-large-v3_947MB", "openai_whisper-medium"])
+        return choices
+    }
+
     private struct RemoteSizeCache: Codable {
         let updatedAt: Date
         let sizes: [String: Int64]

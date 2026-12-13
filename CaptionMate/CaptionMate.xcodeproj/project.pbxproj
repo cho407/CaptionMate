@@ -7,6 +7,7 @@
 	objects = {
 
 /* Begin PBXBuildFile section */
+		99D100032F00000000000001 /* CaptionMateKit in Frameworks */ = {isa = PBXBuildFile; productRef = 99D100022F00000000000001 /* CaptionMateKit */; };
 		99193C782D8BC069008B205B /* WhisperKit in Frameworks */ = {isa = PBXBuildFile; productRef = 99193C772D8BC069008B205B /* WhisperKit */; };
 		99D100012F00000000000001 /* SpeakerKit in Frameworks */ = {isa = PBXBuildFile; productRef = 99D100002F00000000000001 /* SpeakerKit */; };
 /* End PBXBuildFile section */
@@ -108,6 +109,7 @@
 			isa = PBXFrameworksBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				99D100032F00000000000001 /* CaptionMateKit in Frameworks */,
 				99193C782D8BC069008B205B /* WhisperKit in Frameworks */,
 				99D100012F00000000000001 /* SpeakerKit in Frameworks */,
 			);
@@ -170,6 +172,7 @@
 			);
 			name = CaptionMate;
 			packageProductDependencies = (
+				99D100022F00000000000001 /* CaptionMateKit */,
 				99193C772D8BC069008B205B /* WhisperKit */,
 				99D100002F00000000000001 /* SpeakerKit */,
 			);
@@ -260,6 +263,7 @@
 			mainGroup = 9941C98F2D6A13770086EB91;
 			minimizedProjectReferenceProxies = 1;
 			packageReferences = (
+				99D100042F00000000000001 /* XCLocalSwiftPackageReference "CaptionMateKit" */,
 				99193C762D8BC069008B205B /* XCRemoteSwiftPackageReference "argmax-oss-swift" */,
 			);
 			preferredProjectObjectVersion = 77;
@@ -663,6 +667,13 @@
 		};
 /* End XCConfigurationList section */
 
+/* Begin XCLocalSwiftPackageReference section */
+		99D100042F00000000000001 /* XCLocalSwiftPackageReference "CaptionMateKit" */ = {
+			isa = XCLocalSwiftPackageReference;
+			relativePath = CaptionMateKit;
+		};
+/* End XCLocalSwiftPackageReference section */
+
 /* Begin XCRemoteSwiftPackageReference section */
 		99193C762D8BC069008B205B /* XCRemoteSwiftPackageReference "argmax-oss-swift" */ = {
 			isa = XCRemoteSwiftPackageReference;
@@ -675,6 +686,11 @@
 /* End XCRemoteSwiftPackageReference section */
 
 /* Begin XCSwiftPackageProductDependency section */
+		99D100022F00000000000001 /* CaptionMateKit */ = {
+			isa = XCSwiftPackageProductDependency;
+			package = 99D100042F00000000000001 /* XCLocalSwiftPackageReference "CaptionMateKit" */;
+			productName = CaptionMateKit;
+		};
 		99193C772D8BC069008B205B /* WhisperKit */ = {
 			isa = XCSwiftPackageProductDependency;
 			package = 99193C762D8BC069008B205B /* XCRemoteSwiftPackageReference "argmax-oss-swift" */;

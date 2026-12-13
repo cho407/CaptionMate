@@ -15,48 +15,8 @@
 //
 
 import SwiftUI
-import WhisperKit
 
-/// Keep real cue indices across out-of-order imports and simultaneous speakers.
-struct CaptionTimeline {
-    private struct Span {
-        let index: Int
-        let start: Float
-        let end: Float
-        var furthestEnd: Float
-    }
-    private let spans: [Span]
-
-    init(_ segments: [TranscriptionSegment]) {
-        var entries: [Span] = []
-        entries.reserveCapacity(segments.count)
-        var ordered = true
-        for (index, cue) in segments.enumerated() where cue.start.isFinite && cue.end.isFinite && cue.end > cue.start {
-            if let last = entries.last, last.start > cue.start { ordered = false }
-            entries.append(Span(index: index, start: cue.start, end: cue.end, furthestEnd: cue.end))
-        }
-        if !ordered { entries.sort { $0.start < $1.start } }
-        for index in entries.indices.dropFirst() {
-            entries[index].furthestEnd = max(entries[index - 1].furthestEnd, entries[index].end)
-        }
-        spans = entries
-    }
-
-    func index(at seconds: TimeInterval) -> Int? {
-        let time = Float(seconds)
-        var low = 0
-        var high = spans.count
-        while low < high {
-            let mid = low + (high - low) / 2
-            if spans[mid].start <= time { low = mid + 1 } else { high = mid }
-        }
-        while low > 0 && spans[low - 1].furthestEnd > time {
-            low -= 1
-            if spans[low].end > time { return spans[low].index }
-        }
-        return nil
-    }
-
+enum CaptionTimeline {
     static func adjacentIssue(in issues: [SubtitleQualityIssue], selectedID: String?,
                               focused: Int?, step: Int) -> SubtitleQualityIssue? {
         guard !issues.isEmpty else { return nil }
