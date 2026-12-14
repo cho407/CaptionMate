@@ -118,8 +118,8 @@ enum ModelCatalogService {
         .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
 
         let folders: [LocalModelFolderInfo] = folderURLs.compactMap { url in
+            guard hasModelComponents(at: url, fileManager: fileManager) else { return nil }
             let size = folderSize(url: url, fileManager: fileManager)
-            guard size > 0 else { return nil }
 
             return LocalModelFolderInfo(
                 name: url.lastPathComponent,
@@ -128,6 +128,28 @@ enum ModelCatalogService {
         }
 
         return (directoryURL, folders)
+    }
+
+    // A stopped download can leave configuration files and empty model bundles.
+    // Check the runtime inputs without compiling or mapping weights during discovery.
+    static func hasModelComponents(at folder: URL, fileManager: FileManager = .default) -> Bool {
+        func nonempty(_ file: URL) -> Bool {
+            guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else { return false }
+            return values.isRegularFile == true && (values.fileSize ?? 0) > 0
+        }
+        for name in ["MelSpectrogram", "AudioEncoder", "TextDecoder"] {
+            let bundle = folder.appendingPathComponent("\(name).mlmodelc")
+            if fileManager.fileExists(atPath: bundle.path) {
+                guard nonempty(bundle.appendingPathComponent("coremldata.bin")),
+                      nonempty(bundle.appendingPathComponent("model.mil")),
+                      nonempty(bundle.appendingPathComponent("weights/weight.bin")) else { return false }
+            } else {
+                // Match the SDK's fallback for unpackaged Core ML sources.
+                let source = folder.appendingPathComponent("\(name).mlpackage/Data/com.apple.CoreML/model.mlmodel")
+                guard nonempty(source) else { return false }
+            }
+        }
+        return true
     }
 
     static func orderedLocalModelFolders(

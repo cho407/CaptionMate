@@ -79,6 +79,10 @@ enum SpeakerDiarizationModelStore {
         "speaker_clusterer/pyannote-v4/W32A32/PldaProjector.mlmodelc/metadata.json",
         "speaker_clusterer/pyannote-v4/W32A32/PldaProjector.mlmodelc/model.mil",
         "speaker_clusterer/pyannote-v4/W32A32/PldaProjector.mlmodelc/weights/weight.bin",
+        "speaker_segmenter/pyannote-v3/W8A16/SpeakerSegmenter.mlmodelc/coremldata.bin",
+        "speaker_embedder/pyannote-v3/W8A16/SpeakerEmbedder.mlmodelc/coremldata.bin",
+        "speaker_embedder/pyannote-v3/W8A16/SpeakerEmbedderPreprocessor.mlmodelc/coremldata.bin",
+        "speaker_clusterer/pyannote-v4/W32A32/PldaProjector.mlmodelc/coremldata.bin",
     ]
 
     static let requiredFileSizes: [String: Int] = [
@@ -94,6 +98,10 @@ enum SpeakerDiarizationModelStore {
         "speaker_clusterer/pyannote-v4/W32A32/PldaProjector.mlmodelc/metadata.json": 1_766,
         "speaker_clusterer/pyannote-v4/W32A32/PldaProjector.mlmodelc/model.mil": 8_128,
         "speaker_clusterer/pyannote-v4/W32A32/PldaProjector.mlmodelc/weights/weight.bin": 199_040,
+        "speaker_segmenter/pyannote-v3/W8A16/SpeakerSegmenter.mlmodelc/coremldata.bin": 497,
+        "speaker_embedder/pyannote-v3/W8A16/SpeakerEmbedder.mlmodelc/coremldata.bin": 370,
+        "speaker_embedder/pyannote-v3/W8A16/SpeakerEmbedderPreprocessor.mlmodelc/coremldata.bin": 330,
+        "speaker_clusterer/pyannote-v4/W32A32/PldaProjector.mlmodelc/coremldata.bin": 327,
     ]
 
     static let requiredFileSHA256: [String: String] = [
@@ -121,6 +129,14 @@ enum SpeakerDiarizationModelStore {
             "209e641bf4d9c3868c9dc43ab8705094997917eb2df5f5d8c8fda09fed54b1d4",
         "speaker_clusterer/pyannote-v4/W32A32/PldaProjector.mlmodelc/weights/weight.bin":
             "a1dbbb651a0a67fcfe5334672f459df090fa960917a6ee3a5423245a7ab92ced",
+        "speaker_segmenter/pyannote-v3/W8A16/SpeakerSegmenter.mlmodelc/coremldata.bin":
+            "6c356ed983b2a3332ce51299ca0f9747a35cb6c2a67b0ac24c69dbef3f989634",
+        "speaker_embedder/pyannote-v3/W8A16/SpeakerEmbedder.mlmodelc/coremldata.bin":
+            "1597d6c037ac52436b5c2e1abc47e6c68483c19eeac75267dfb8795a78ec07c5",
+        "speaker_embedder/pyannote-v3/W8A16/SpeakerEmbedderPreprocessor.mlmodelc/coremldata.bin":
+            "b4ebd0b9ce5a84768672663aff426eb19f9648d4b9f74286f0e19fc753ad76ba",
+        "speaker_clusterer/pyannote-v4/W32A32/PldaProjector.mlmodelc/coremldata.bin":
+            "6f6820ccf221d4cc7c107101d0ae4d716eb224e4fdffaf8f7ca36af70ae64c40",
     ]
 
     static func defaultRootURL(fileManager: FileManager = .default) -> URL? {

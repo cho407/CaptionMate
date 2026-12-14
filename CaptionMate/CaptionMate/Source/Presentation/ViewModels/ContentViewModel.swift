@@ -2644,6 +2644,10 @@ class ContentViewModel: ObservableObject {
         let localModelPath = modelManagementState.localModelPath
 
         let task = Task.detached(priority: .background) { [weak self] in
+            // Only remove a folder created by this attempt. A retry may reuse
+            // partial files, and a catalog refresh may not have finished yet.
+            let target = try? ModelCatalogService.modelFolderURL(for: model, in: localModelPath)
+            let canRemovePartial = target.map { !FileManager.default.fileExists(atPath: $0.path) } ?? false
             do {
                 let resourceValues = try documents
                     .resourceValues(forKeys: [.volumeAvailableCapacityKey])
@@ -2751,9 +2755,10 @@ class ContentViewModel: ObservableObject {
                     throw CancellationError()
                 }
 
-                let actualSize = await Task.detached {
-                    ModelCatalogService.folderSize(url: modelFolder)
-                }.value
+                guard ModelCatalogService.hasModelComponents(at: modelFolder) else {
+                    throw CocoaError(.fileReadCorruptFile)
+                }
+                let actualSize = ModelCatalogService.folderSize(url: modelFolder)
                 try Task.checkCancellation()
 
                 let didCommit = await MainActor.run { [weak self] in
@@ -2795,7 +2800,7 @@ class ContentViewModel: ObservableObject {
                 let ownsOperation = await MainActor.run { [weak self] in
                     self?.modelDownloadOperationIDs[model] == operationID
                 }
-                if ownsOperation {
+                if ownsOperation && canRemovePartial {
                     Self.cleanupPartialDownload(model, localModelPath: localModelPath)
                 }
                 await MainActor.run { [weak self] in
@@ -2806,7 +2811,7 @@ class ContentViewModel: ObservableObject {
                 let ownsOperation = await MainActor.run { [weak self] in
                     self?.modelDownloadOperationIDs[model] == operationID
                 }
-                if ownsOperation {
+                if ownsOperation && canRemovePartial {
                     Self.cleanupPartialDownload(model, localModelPath: localModelPath)
                 }
                 await MainActor.run { [weak self] in

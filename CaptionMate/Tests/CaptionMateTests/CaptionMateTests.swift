@@ -2243,6 +2243,15 @@ struct ContentViewModelTests {
         var report = SpeakerDiarizationModelStore.validationReport(for: rootURL)
         #expect(report.isValid)
 
+        for metadata in SpeakerDiarizationModelStore.requiredRelativeFilePaths where metadata.hasSuffix("/metadata.json") {
+            let path = String(metadata.dropLast("metadata.json".count)) + "coremldata.bin"
+            let header = rootURL.appendingPathComponent(path)
+            let data = try Data(contentsOf: header)
+            try FileManager.default.removeItem(at: header)
+            #expect(SpeakerDiarizationModelStore.validationReport(for: rootURL).missingRelativePaths == [path])
+            try data.write(to: header)
+        }
+
         let emptyFile = rootURL.appendingPathComponent(
             SpeakerDiarizationModelStore.requiredRelativeFilePaths[0]
         )
@@ -2475,7 +2484,7 @@ struct ContentViewModelTests {
         ) == ["openai_whisper-tiny": 76_600_000])
     }
 
-    @Test("빈 Whisper 폴더는 설치 목록에서 제외하고 디스크에는 보존한다")
+    @Test("미완료 Whisper 다운로드는 설치 목록에서 제외하고 재시도를 위해 보존한다")
     func testEmptyLocalModelFolderIsNotInstalled() throws {
         let fileManager = FileManager.default
         let modelStorage = "CaptionMateEmptyModelTest-\(UUID().uuidString)"
@@ -2489,8 +2498,19 @@ struct ContentViewModelTests {
         let populatedURL = rootURL.appendingPathComponent("openai_whisper-base", isDirectory: true)
         try fileManager.createDirectory(at: emptyURL, withIntermediateDirectories: true)
         try fileManager.createDirectory(at: populatedURL, withIntermediateDirectories: true)
-        let markerURL = populatedURL.appendingPathComponent("model-data.marker")
-        try Data("present".utf8).write(to: markerURL)
+        let header = populatedURL.appendingPathComponent("AudioEncoder.mlmodelc/coremldata.bin")
+        for name in ["MelSpectrogram", "AudioEncoder", "TextDecoder"] {
+            let bundle = populatedURL.appendingPathComponent("\(name).mlmodelc")
+            try fileManager.createDirectory(at: bundle.appendingPathComponent("weights"), withIntermediateDirectories: true)
+            for path in ["model.mil", "weights/weight.bin", "coremldata.bin"] {
+                try Data([1]).write(to: bundle.appendingPathComponent(path))
+            }
+        }
+        try Data().write(to: header)
+        let partial = try ModelCatalogService.loadLocalModelFolders(modelStorage: modelStorage)
+        #expect(partial.folders.isEmpty)
+        #expect(fileManager.fileExists(atPath: header.path))
+        try Data([1]).write(to: header)
 
         let result = try ModelCatalogService.loadLocalModelFolders(
             modelStorage: modelStorage,
@@ -2500,7 +2520,7 @@ struct ContentViewModelTests {
         #expect(result.folders.map(\.name) == ["openai_whisper-base"])
         #expect((result.folders.first?.size ?? 0) > 0)
         #expect(fileManager.fileExists(atPath: emptyURL.path))
-        #expect(fileManager.fileExists(atPath: markerURL.path))
+        #expect(try Data(contentsOf: header) == Data([1]))
     }
 
     @Test("모델 폴더 경로는 저장소 루트 밖으로 벗어날 수 없다")
