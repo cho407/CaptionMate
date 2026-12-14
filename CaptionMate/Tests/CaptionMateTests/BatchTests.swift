@@ -45,6 +45,21 @@ private final class SyntheticBatchModel: ContentViewModel {
 @MainActor
 @Suite(.serialized)
 struct BatchTests {
+    @Test("Multiple captions in one recognition window cannot reuse the next window's IDs")
+    func distinctIDsAfterMerge() {
+        func window(at offset: Float) -> TranscriptionResult {
+            let cues = [
+                TranscriptionSegment(id: 0, start: offset, end: offset + 1, text: "First"),
+                TranscriptionSegment(id: 1, start: offset + 1, end: offset + 2, text: "Second"),
+            ]
+            return TranscriptionResult(text: "First Second", segments: cues, language: "en", timings: .init())
+        }
+        let result = TranscriptionUtilities.mergeTranscriptionResults([window(at: 0), window(at: 30)])
+        WhisperTranscriptionService.trimPadding(in: result, sampleCount: 33 * WhisperKit.sampleRate)
+        #expect(result.segments.map(\.id) == [0, 1, 2, 3])
+        #expect(result.segments.map(\.start) == [0, 1, 30, 31])
+    }
+
     @Test("Clip decoder padding before diarization or saving; keep text, not invented word times")
     func boundedTranscription() throws {
         let words = [

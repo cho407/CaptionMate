@@ -109,6 +109,8 @@ struct SubtitleExportRequest: Equatable, Sendable {
         for index in sources {
             guard !Task.isCancelled else { return nil }
             var segment = segments[index]
+            // Older projects can contain repeated chunk-local IDs. Number the JSON rows in output order.
+            if format == .json { segment.id = output.segments.count }
             let assignment = assignments.indices.contains(index) ? assignments[index] : nil
             let name = assignment.flatMap { speakerNames[$0.speakerID] }
             let text = outputText(segment.text, assignment: assignment, name: name)

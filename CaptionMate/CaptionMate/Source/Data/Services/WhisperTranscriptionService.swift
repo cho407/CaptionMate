@@ -26,6 +26,10 @@ enum WhisperTranscriptionService {
         var segments = result.segments
         let count = segments.count
         RecognitionTimeline.trimPadding(&segments, duration: duration)
+        // The SDK merges chunk-local IDs using the chunk index, not the number of preceding cues.
+        for index in segments.indices where segments[index].id != index {
+            segments[index].id = index
+        }
         if segments.count != count {
             result.text = segments.lazy.map(\.text).joined(separator: " ")
         }

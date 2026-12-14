@@ -255,6 +255,7 @@ struct ExportTests {
         case .json:
             let decoded = try JSONDecoder().decode(TranscriptionResult.self, from: Data(file.utf8))
             #expect(decoded.segments.map(\.text) == plan.cues.map(\.text))
+            #expect(decoded.segments.map(\.id) == [0, 1])
             #expect(decoded.segments.last?.words == words)
         case .txt, .doc:
             for cue in plan.cues {
