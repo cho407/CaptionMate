@@ -24,7 +24,6 @@
 import AVFAudio
 import AVFoundation
 import SwiftUI
-import WhisperKit
 
 struct ContentView: View {
     @ObservedObject var viewModel: ContentViewModel
@@ -53,11 +52,6 @@ struct ContentView: View {
                 .frame(minWidth: 600, minHeight: 500)
                 .environment(\.locale, .init(identifier: viewModel.appLanguage))
         }
-        .sheet(isPresented: $viewModel.uiState.showFirstRunGuide) {
-            FirstRunGuideView(viewModel: viewModel)
-                .frame(minWidth: 420, minHeight: 300)
-                .environment(\.locale, .init(identifier: viewModel.appLanguage))
-        }
         .alert("Language Changed", isPresented: $viewModel.uiState.isLanguageChanged) {
             Button("OK") {}
         } message: {
@@ -67,7 +61,6 @@ struct ContentView: View {
             viewModel.fetchModels()
             viewModel.refreshProjectLibrary()
             viewModel.refreshSpeakerDiarizationModelState()
-            viewModel.presentFirstRunGuideIfNeeded()
 #if DEBUG
             viewModel.activateSpeakerFixtureNavigationForUITestingIfNeeded()
 #endif
@@ -448,115 +441,6 @@ private struct ProjectLibraryRow: View {
             RoundedRectangle(cornerRadius: 6)
                 .fill(isActive ? Color.accentColor.opacity(0.10) : Color.clear)
         )
-    }
-}
-
-private struct FirstRunGuideView: View {
-    @ObservedObject var viewModel: ContentViewModel
-    @ObservedObject private var modelState: ModelManagementState
-
-    init(viewModel: ContentViewModel) {
-        self.viewModel = viewModel
-        modelState = viewModel.modelManagementState
-    }
-
-    private var recommendedModel: String {
-        WhisperKit.recommendedModels().default
-    }
-
-    private var recommendedModelIsLocal: Bool {
-        modelState.localModels.contains(recommendedModel)
-    }
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                Label("Ready CaptionMate", systemImage: "sparkles")
-                    .font(.title3.weight(.semibold))
-                Spacer()
-                Button {
-                    viewModel.dismissFirstRunGuide()
-                } label: {
-                    Image(systemName: "xmark.circle.fill")
-                        .foregroundStyle(.secondary)
-                }
-                .buttonStyle(.plain)
-                .accessibilityLabel(Text("Close"))
-            }
-
-            VStack(alignment: .leading, spacing: 12) {
-                FirstRunChecklistRow(
-                    symbol: recommendedModelIsLocal ? "checkmark.circle.fill" : "arrow.down.circle",
-                    title: recommendedModelIsLocal ?
-                        LocalizedStringKey("Recommended model is local") :
-                        LocalizedStringKey("Recommended model"),
-                    detail: Text(verbatim: modelState.displayName(for: recommendedModel))
-                )
-                FirstRunChecklistRow(
-                    symbol: modelState.isSpeakerDiarizationModelReady ? "checkmark.circle.fill" : "person.2.wave.2",
-                    title: "Speaker diarization",
-                    detail: modelState.isSpeakerDiarizationModelReady ?
-                        Text("Offline model is ready") :
-                        Text("Default offline model · \(modelState.formattedSpeakerDiarizationModelSize)")
-                )
-                FirstRunChecklistRow(
-                    symbol: "waveform",
-                    title: "Audio or Video",
-                    detail: Text("Import one file or a batch queue.")
-                )
-                FirstRunChecklistRow(
-                    symbol: "checklist",
-                    title: "Subtitle review",
-                    detail: Text("Fix quality warnings before export.")
-                )
-            }
-
-            Spacer()
-
-            HStack {
-                Button("Later") {
-                    viewModel.dismissFirstRunGuide()
-                }
-                Spacer()
-                Button {
-                    viewModel.dismissFirstRunGuide()
-                    viewModel.uiState.isModelmanagerViewPresented = true
-                } label: {
-                    Label("Models", systemImage: "tray.full")
-                }
-                Button {
-                    viewModel.prepareRecommendedModelFromGuide()
-                } label: {
-                    Label(
-                        recommendedModelIsLocal ? "Load Model" : "Download Model",
-                        systemImage: recommendedModelIsLocal ? "bolt.fill" : "arrow.down.circle.fill"
-                    )
-                }
-                .buttonStyle(.borderedProminent)
-            }
-        }
-        .padding(20)
-    }
-}
-
-private struct FirstRunChecklistRow: View {
-    let symbol: String
-    let title: LocalizedStringKey
-    let detail: Text
-
-    var body: some View {
-        HStack(alignment: .top, spacing: 10) {
-            Image(systemName: symbol)
-                .foregroundStyle(Color.accentColor)
-                .frame(width: 20)
-            VStack(alignment: .leading, spacing: 2) {
-                Text(title)
-                    .font(.subheadline.weight(.semibold))
-                detail
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-        }
     }
 }
 

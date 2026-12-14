@@ -453,7 +453,6 @@ class ContentViewModel: ObservableObject {
     @AppStorage("revealExportInFinder") var revealExportInFinder = false {
         willSet { if newValue != revealExportInFinder { objectWillChange.send() } }
     }
-    @AppStorage("hasSeenFirstRunGuide") var hasSeenFirstRunGuide: Bool = false
     @AppStorage("speakerDiarizationModelManifestVersion")
     private var speakerDiarizationModelManifestVersion: Int = 0
 
@@ -722,17 +721,14 @@ class ContentViewModel: ObservableObject {
 
     private func configureBaseDefaultsForUITesting() {
         appLanguage = "en-US"
-        hasSeenFirstRunGuide = true
         enableSpeakerDiarization = false
         includeSpeakerLabelsInExport = true
         speakerDiarizationSpeakerCount = 0
-        uiState.showFirstRunGuide = false
         uiState.showAdvancedOptions = false
         uiState.isModelmanagerViewPresented = false
     }
 
     private func configureSpeakerFixtureForUITesting() {
-        hasSeenFirstRunGuide = true
         appLanguage = "en-US"
         enableSpeakerDiarization = true
         includeSpeakerLabelsInExport = true
@@ -784,7 +780,6 @@ class ContentViewModel: ObservableObject {
         audioState.importedAudioURL = audioURL
         audioState.totalDuration = 30
         uiState.isTranscribingView = true
-        uiState.showFirstRunGuide = false
         uiState.isModelmanagerViewPresented = false
         refreshSubtitleQualityIssues()
         if Self.launchArguments.contains(UITestArgument.modelReadinessFixture) {
@@ -841,31 +836,18 @@ class ContentViewModel: ObservableObject {
         }
     }
 
-    func presentFirstRunGuideIfNeeded() {
-        guard !hasSeenFirstRunGuide else { return }
-        uiState.showFirstRunGuide = true
-    }
-
-    func dismissFirstRunGuide() {
-        hasSeenFirstRunGuide = true
-        uiState.showFirstRunGuide = false
-    }
-
-    func prepareRecommendedModelFromGuide() {
-        guard canChangeModel else { return }
-        pendingModelLoadAfterDownload = recommendedModel
-        dismissFirstRunGuide()
-
-        if modelManagementState.localModels.contains(recommendedModel) {
-            loadPendingModelIfReady()
-        } else {
-            downloadModel(recommendedModel)
-            showUserMessage(
-                .info,
-                title: "Downloading Recommended Model",
-                detail: modelManagementState.displayName(for: recommendedModel)
-            )
+    /// Offer setup only when a recording actually needs it. Opening subtitles never requires inference.
+    var setupModel: String? {
+        let state = modelManagementState
+        guard audioState.importedAudioURL != nil, canChangeModel, !isExporting,
+              state.modelState == .unloaded, !state.hasVisibleDownloadActivity else { return nil }
+        if !state.localModels.isEmpty {
+            return state.localModels.contains(selectedModel) ? selectedModel : state.localModels.first
         }
+        guard state.catalogLoadState == .ready else { return nil }
+        return ModelCatalogService.qualityChoices(
+            available: state.availableModels, recommended: recommendedModel, translating: selectedTask == "translate"
+        ).first?.model
     }
 
     func applySelectedExportPreset(showMessage: Bool = true) {
@@ -2974,7 +2956,7 @@ class ContentViewModel: ObservableObject {
     // MARK: - 파일 선택 및 처리
 
     var canImportFiles: Bool {
-        !uiState.isFilePickerPresented && !uiState.showStudioImport && !isBatchTranscribing && !audioState.isTranscribing &&
+        !uiState.isFilePickerPresented && uiState.studioImport == nil && !isBatchTranscribing && !audioState.isTranscribing &&
             !isTranscriptionBusy && !isSpeakerDiarizationBusy && !isExporting
     }
 
@@ -4320,7 +4302,10 @@ class ContentViewModel: ObservableObject {
     func selectSubtitle(at index: Int) {
         guard transcriptionState.confirmedSegments.indices.contains(index) else { return }
         uiState.focusedSubtitleSegmentIndex = index
-        if canPlayImportedAudio {
+        if repeatingSegment != nil {
+            pauseImportedAudio()
+            toggleSegmentRepeat(at: index)
+        } else if canPlayImportedAudio {
             seekToPosition(TimeInterval(transcriptionState.confirmedSegments[index].start))
         }
     }
@@ -4693,7 +4678,7 @@ class ContentViewModel: ObservableObject {
             return
         }
         guard canPlayImportedAudio, transcriptionState.confirmedSegments.indices.contains(index) else { return }
-        pauseImportedAudio()
+        if audioState.isPlaying { pauseImportedAudio() }
         playTranscriptionSegment(at: index)
         guard audioState.isPlaying, let end = playbackSegmentEnd else { return }
         let start = audioPlaybackState.currentPlayerTime
@@ -5263,7 +5248,10 @@ class ContentViewModel: ObservableObject {
         let operationID = beginAudioImportOperation()
         pendingDrop = (Array(repeating: nil, count: providers.count), [], providers.count)
         for (index, provider) in providers.enumerated() {
-            let load = provider.loadDataRepresentation(forTypeIdentifier: UTType.fileURL.identifier) {
+            // Finder can also advertise public.url. Prefer its local representation.
+            let isFile = provider.hasItemConformingToTypeIdentifier(UTType.fileURL.identifier)
+            let type = isFile ? UTType.fileURL : .url
+            let load = provider.loadDataRepresentation(forTypeIdentifier: type.identifier) {
                 [weak self] data, _ in
                 let url = data.flatMap { URL(dataRepresentation: $0, relativeTo: nil) }
                 Task { @MainActor [weak self] in
@@ -5284,7 +5272,17 @@ class ContentViewModel: ObservableObject {
                         return
                     }
                     self.cancelAudioImport()
-                    self.importSelectedFiles(drop.urls.compactMap { $0 })
+                    guard self.canImportFiles else { return }
+                    if drop.urls.count == 1, !isFile {
+                        guard YouTubeStudioLink.subtitlesURL(for: url.absoluteString) != nil else {
+                            self.showUserMessage(.warning, title: "Import Failed",
+                                                 detail: "Paste a video link from youtube.com or youtu.be.")
+                            return
+                        }
+                        self.uiState.studioImport = .init(link: url.absoluteString)
+                    } else {
+                        self.importSelectedFiles(drop.urls.compactMap { $0 })
+                    }
                 }
             }
             pendingDrop?.loads.append(load)

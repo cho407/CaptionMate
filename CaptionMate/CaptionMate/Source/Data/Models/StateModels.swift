@@ -332,8 +332,21 @@ enum SubtitleQualityChecker {
     static let maxDuration: Float = 7.0
     static let maxCharactersPerSecond: Float = 17.0
 
+    // Preserve editor indices. Only allocate an index map when the document is out of time order.
+    static func chronologicalSuccessors(_ segments: [TranscriptionSegment]) -> [Int]? {
+        guard segments.indices.dropFirst().contains(where: {
+            segments[$0].start < segments[$0 - 1].start
+        }) else { return nil }
+        let ordered = segments.indices.filter { segments[$0].start.isFinite }
+            .sorted { segments[$0].start < segments[$1].start }
+        var next = Array(repeating: segments.endIndex, count: segments.count)
+        for (index, successor) in zip(ordered, ordered.dropFirst()) { next[index] = successor }
+        return next
+    }
+
     static func check(segments: [TranscriptionSegment]) -> [SubtitleQualityIssue] {
         var issues: [SubtitleQualityIssue] = []
+        let successors = chronologicalSuccessors(segments)
 
         for index in segments.indices {
             let segment = segments[index]
@@ -350,7 +363,7 @@ enum SubtitleQualityChecker {
                 ))
             }
 
-            if duration <= 0 {
+            if !duration.isFinite || duration <= 0 || segment.start < 0 {
                 issues.append(.init(
                     segmentIndex: index,
                     severity: .error,
@@ -405,8 +418,8 @@ enum SubtitleQualityChecker {
                 ))
             }
 
-            if index < segments.index(before: segments.endIndex),
-               segment.end > segments[index + 1].start {
+            let next = successors?[index] ?? index + 1
+            if next < segments.endIndex, segment.end > segments[next].start {
                 issues.append(.init(
                     segmentIndex: index,
                     severity: .warning,
@@ -759,6 +772,19 @@ class ModelManagementState: ObservableObject {
         speakerDiarizationModelNeedsUpdate = modelIsValidAfterFailure && updateIsRequired
     }
 
+    /// Keep variant IDs in model management, not beside the actual download size.
+    func downloadSummary(for model: String) -> String {
+        let name: String
+        if model.hasPrefix("openai_whisper-"), let family = model.split(separator: "_").dropFirst().first {
+            name = family.replacingOccurrences(of: "whisper-", with: "Whisper ")
+                .replacingOccurrences(of: "large-v3-v20240930", with: "Large v3 Turbo")
+        } else {
+            name = displayName(for: model)
+        }
+        let size = ByteCountFormatter.string(fromByteCount: downloadDisplaySize(for: model), countStyle: .file)
+        return "\(name) · \(size)"
+    }
+
     func displayName(for model: String) -> String {
         return model.components(separatedBy: "_").dropFirst().joined(separator: " ")
             .replacingOccurrences(of: "-", with: " ")
@@ -786,8 +812,13 @@ struct AudioState {
 }
 
 struct UIState {
+    struct StudioImport: Identifiable {
+        var link = ""
+        var id: String { link }
+    }
+
     var isFilePickerPresented: Bool = false
-    var showStudioImport: Bool = false
+    var studioImport: StudioImport?
     var columnVisibility: NavigationSplitViewVisibility = .all
     var showComputeUnits: Bool = false
     var showAdvancedOptions: Bool = false
@@ -798,7 +829,6 @@ struct UIState {
     var showDownloadErrorAlert: Bool = false
     var downloadError: DownloadError? = nil
     var userMessage: UserMessage?
-    var showFirstRunGuide: Bool = false
     var subtitleQualityIssues: [SubtitleQualityIssue] = []
     var showSubtitleReview: Bool = false
     var subtitleReviewIsForExport: Bool = false

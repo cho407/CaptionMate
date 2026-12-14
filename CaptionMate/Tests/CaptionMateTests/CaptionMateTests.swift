@@ -2488,6 +2488,28 @@ struct ContentViewModelTests {
         #expect(!FileManager.default.fileExists(atPath: backupRoot.path))
     }
 
+    @Test("전사할 미디어가 있을 때만 모델을 제안하며, 다운로드보다 설치된 모델을 우선한다")
+    @MainActor
+    func firstMediaSetup() {
+        let model = ContentViewModel()
+        defer { model.prepareForClose() }
+        let state = model.modelManagementState
+        state.availableModels = ["openai_whisper-small"]
+        state.catalogLoadState = .ready
+        #expect(model.setupModel == nil)
+        model.audioState.importedAudioURL = URL(fileURLWithPath: "/recording.wav")
+        #expect(model.setupModel == "openai_whisper-small")
+        #expect(!state.hasVisibleDownloadActivity)
+        state.currentDownloadingModels.insert("openai_whisper-small")
+        #expect(model.setupModel == nil)
+        state.currentDownloadingModels.removeAll()
+        state.localModels = ["openai_whisper-tiny"]
+        state.catalogLoadState = .failed("Offline")
+        #expect(model.setupModel == "openai_whisper-tiny")
+        state.modelState = .loaded
+        #expect(model.setupModel == nil)
+    }
+
     @Test("모델 카탈로그 크기 추정과 캐시 테스트")
     func testModelCatalogSizeEstimatesAndCache() throws {
         #expect(ModelCatalogService.estimatedDownloadSize(for: "openai_whisper-tiny") == 76_600_000)
@@ -4769,7 +4791,6 @@ struct LocalizationCatalogTests {
         "Auto Language",
         "Choose a short name for this saved subtitle project.",
         "Compute Units",
-        "Default offline model · %@",
         "Delete This Project?",
         "Delete Project",
         "Duplicate Project",
@@ -4777,9 +4798,10 @@ struct LocalizationCatalogTests {
         "Downloading",
         "Drag and drop a file here",
         "Edit Subtitles",
-        "Fix quality warnings before export.",
+        "Go to Segment %lld",
         "Import Files",
-        "Import one file or a batch queue.",
+        "Loop Segment",
+        "Next caption",
         "Language Changed",
         "Later",
         "Load Model",
@@ -4788,7 +4810,7 @@ struct LocalizationCatalogTests {
         "More Project Actions",
         "No saved projects",
         "Nothing to Save",
-        "Offline model is ready",
+        "Previous caption",
         "Open Without Saving",
         "Project Delete Failed",
         "Project Deleted",
@@ -4804,9 +4826,8 @@ struct LocalizationCatalogTests {
         "Project Saved",
         "Projects",
         "Reconnect Audio",
-        "Ready CaptionMate",
         "Recommended model",
-        "Recommended model is local",
+        "YouTube Link…",
         "Refresh Projects",
         "Relink Audio",
         "Rename",

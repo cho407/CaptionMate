@@ -52,10 +52,10 @@ struct CaptionMateApp: App {
                 .onChange(of: contentViewModel.appLanguage) { _, _ in
                     refreshMenuBarLocalization()
                 }
-                .sheet(isPresented: $contentViewModel.uiState.showStudioImport) {
-                    YouTubeStudioImportView {
+                .sheet(item: $contentViewModel.uiState.studioImport) { request in
+                    YouTubeStudioImportView(link: request.link) {
                         guard let window = NSApp.mainWindow else { return }
-                        contentViewModel.uiState.showStudioImport = false
+                        contentViewModel.uiState.studioImport = nil
                         contentViewModel.presentImportPanel(on: window, subtitlesOnly: false)
                     }
                     .environment(\.locale, Locale(identifier: contentViewModel.appLanguage))
@@ -76,7 +76,7 @@ struct CaptionMateApp: App {
                     .keyboardShortcut("o", modifiers: [.command, .shift])
                     .disabled(importBusy)
                 Button(localizedMenuBarText("Import from YouTube Studio…")) {
-                    contentViewModel.uiState.showStudioImport = true
+                    contentViewModel.uiState.studioImport = .init()
                 }
                 .disabled(importBusy)
             }

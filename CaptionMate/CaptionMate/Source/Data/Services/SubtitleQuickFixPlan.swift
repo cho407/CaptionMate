@@ -82,15 +82,16 @@ struct SubtitleQuickFixPlan {
         }
 
         let segments = source.segments
+        let successors = SubtitleQualityChecker.chronologicalSuccessors(segments)
         func nextStart(after index: Int) -> Float? {
             // Only skip blanks that this very plan removes. A hidden cue is still a boundary.
-            var next = index + 1
+            var next = successors?[index] ?? index + 1
             while next < segments.count {
                 let removable = source.filter == nil || allowed[next]?.contains(.removeEmpty) == true
                 if !removable || !segments[next].text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                     return segments[next].start
                 }
-                next += 1
+                next = successors?[next] ?? next + 1
             }
             return nil
         }

@@ -64,6 +64,40 @@ struct MediaTests {
         #expect(YouTubeStudioLink.subtitlesURL(for: link) == nil)
     }
 
+    @Test("Dropping one YouTube link offers Studio without replacing a batch; other URL drops never open it",
+          arguments: ["https://youtu.be/AbC_d-01234", "https://youtube.com.example.org/watch?v=AbC_d-01234", "mixed"])
+    @MainActor
+    func dropStudioLink(_ input: String) async throws {
+        let directory = try makeDirectory()
+        let model = ContentViewModel(projectStore: .init(rootURL: directory))
+        defer { model.prepareForClose(); try? FileManager.default.removeItem(at: directory) }
+        let movie = directory.appendingPathComponent("Interview.mp4")
+        model.setBatchQueue([movie], needsSecurityScopedAccess: false)
+        let url = try #require(URL(string: input == "mixed" ? "https://youtu.be/AbC_d-01234" : input))
+        let provider = NSItemProvider()
+        provider.registerDataRepresentation(forTypeIdentifier: UTType.url.identifier, visibility: .all) { done in
+            done(url.dataRepresentation, nil)
+            return nil
+        }
+        let ready = XCTestExpectation(description: "Drop handled")
+        let observation = model.$uiState.first { $0.studioImport != nil || $0.userMessage?.title == "Import Failed" }
+            .sink { _ in ready.fulfill() }
+        defer { observation.cancel() }
+        model.handleDroppedFiles(providers: input == "mixed" ? [fileProvider(movie), provider] : [provider])
+        let outcome = await XCTWaiter.fulfillment(of: [ready], timeout: 5)
+        try #require(outcome == .completed)
+        #expect(model.batchQueue.map(\.url) == [movie])
+        if input == "https://youtu.be/AbC_d-01234" {
+            #expect(model.uiState.studioImport?.link == input)
+            #expect(!model.canImportFiles)
+            model.uiState.studioImport = nil
+            #expect(model.canImportFiles)
+        } else {
+            #expect(model.uiState.studioImport == nil)
+            #expect(model.uiState.userMessage?.title == "Import Failed")
+        }
+    }
+
     @Test("The picker and Finder open a single subtitle file in the editor without preparing media",
           arguments: ["SRT", "vtt"])
     @MainActor

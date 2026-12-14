@@ -94,6 +94,11 @@ struct BatchTests {
         #expect(ModelCatalogService.supportsTranslation("openai_whisper-large-v3_turbo"))
         let recognition = ModelCatalogService.qualityChoices(available: available, recommended: turbo, translating: false)
         #expect(recognition.map(\.model) == [turbo, full])
+        let state = ContentViewModel().modelManagementState
+        state.modelSizes[turbo] = 632_000_000
+        let size = ByteCountFormatter.string(fromByteCount: 632_000_000, countStyle: .file)
+        #expect(state.downloadSummary(for: turbo) == "Whisper Large v3 Turbo · \(size)")
+        #expect(!state.downloadSummary(for: "openai_whisper-large-v3_turbo_954MB").contains("Large v3 Turbo"))
     }
 
     @Test("Changing export granularity never changes the next recognition pass")

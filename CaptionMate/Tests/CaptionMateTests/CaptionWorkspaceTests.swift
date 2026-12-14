@@ -81,6 +81,15 @@ struct CaptionWorkspaceTests {
         #expect(model.uiState.isSubtitleEditing && model.uiState.focusedSubtitleSegmentIndex == 0)
         #expect(model.audioPlaybackState.currentPlayerTime == 1.25)
         #expect(model.audioPlayer?.isPlaying == false)
+
+        model.toggleSegmentRepeat(at: 0)
+        #expect(model.repeatingSegment == (0 ..< 1))
+        model.selectSubtitle(at: 1)
+        #expect(model.repeatingSegment == (1.25 ..< Double(Float(1.8))))
+        #expect(model.uiState.focusedSubtitleSegmentIndex == 1)
+        model.toggleSegmentRepeat(at: 1)
+        #expect(model.repeatingSegment == nil)
+        #expect(model.audioPlayer?.isPlaying == false)
     }
 
     @Test("An empty cue stays directly editable between grouped turns, without audio") @MainActor

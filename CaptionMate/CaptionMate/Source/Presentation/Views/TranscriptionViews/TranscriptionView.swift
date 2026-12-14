@@ -57,6 +57,26 @@ struct TranscriptionView: View {
         follow = false
         pendingTextFocus = index
         viewModel.beginSubtitleEditing(at: index)
+        if viewModel.repeatingSegment != nil { viewModel.selectSubtitle(at: index) }
+    }
+
+    private func cueStep(_ offset: Int) -> some View {
+        let destination = (viewModel.uiState.focusedSubtitleSegmentIndex ?? 0) + offset
+        let title: LocalizedStringKey = offset < 0 ? "Previous caption" : "Next caption"
+        return Button {
+            guard NSApp.keyWindow?.makeFirstResponder(nil) != false else { return }
+            searchFocused = false
+            follow = false
+            pendingTextFocus = destination
+            viewModel.selectSubtitle(at: destination)
+        } label: {
+            Label(title, systemImage: offset < 0 ? "chevron.up" : "chevron.down")
+                .labelStyle(.iconOnly)
+        }
+        .help(Text(title))
+        .disabled(!segments.indices.contains(destination))
+        .keyboardShortcut(offset < 0 ? .leftArrow : .rightArrow, modifiers: [.option, .command])
+        .accessibilityIdentifier(offset < 0 ? "transcription.previousCue" : "transcription.nextCue")
     }
 
     var body: some View {
@@ -92,6 +112,11 @@ struct TranscriptionView: View {
 
             if viewModel.uiState.isSubtitleEditing && !segments.isEmpty {
                 HStack(spacing: 8) {
+                    ControlGroup {
+                        cueStep(-1)
+                        cueStep(1)
+                    }
+                    .fixedSize()
                     SubtitleSearchReplaceBar(viewModel: viewModel, searchFocused: $searchFocused)
                     if viewModel.enableSpeakerDiarization || viewModel.hasSpeakerReviewContext {
                         Button { showSpeakers.toggle() } label: {

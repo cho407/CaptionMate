@@ -107,6 +107,8 @@ struct TranscriptionPlaybackBar: View {
                 .foregroundStyle(viewModel.repeatingSegment == nil ? Color.primary : .accentColor)
                 .disabled(selectedRange == nil && viewModel.repeatingSegment == nil)
                 .help("Loop Segment")
+                .keyboardShortcut("l", modifiers: [.command, .option])
+                .accessibilityIdentifier("transcription.repeatCue")
                 .accessibilityAddTraits(viewModel.repeatingSegment == nil ? [] : .isSelected)
                 Toggle(isOn: $follow) {
                     Label("Follow Playback", systemImage: "scope").labelStyle(.iconOnly)

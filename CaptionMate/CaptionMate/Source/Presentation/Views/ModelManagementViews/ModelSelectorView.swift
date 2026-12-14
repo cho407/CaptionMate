@@ -27,7 +27,7 @@ import WhisperKit
 struct ModelSelectorView: View {
     @ObservedObject var viewModel: ContentViewModel
     @ObservedObject var modelState: ModelManagementState
-    @State private var didCheckStartupModels = false
+    @State private var didPrepareFirstRecording = false
 
     init(viewModel: ContentViewModel) {
         self.viewModel = viewModel
@@ -102,23 +102,27 @@ struct ModelSelectorView: View {
         }
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("modelSelector.container")
-        .onChange(of: modelState.catalogLoadState, initial: true) { _, state in
-            // The local scan completes before the remote catalog. Never interrupt import with an empty-model sheet.
-            guard !didCheckStartupModels, state == .loadingRemote || state == .ready else { return }
-            didCheckStartupModels = true
-#if DEBUG
-            guard !viewModel.shouldSkipModelSelectorAutoActionsForUITesting else { return }
-#endif
-            guard modelState.modelState == .unloaded, viewModel.canChangeModel,
-                  let firstLocal = modelState.localModels.first else { return }
-            let selected = viewModel.selectedModel
-            viewModel.selectModel(modelState.localModels.contains(selected) ? selected : firstLocal)
+        .onChange(of: viewModel.audioState.importedAudioURL, initial: true) { _, _ in
+            prepareFirstRecording()
+        }
+        .onChange(of: modelState.localModels) { _, _ in
+            prepareFirstRecording()
         }
         .onChange(of: viewModel.selectedModel) { _, newModel in
             if viewModel.modelManagementState.localModels.contains(newModel) {
                 viewModel.loadModel(newModel)
             }
         }
+    }
+
+    private func prepareFirstRecording() {
+#if DEBUG
+        guard !viewModel.shouldSkipModelSelectorAutoActionsForUITesting else { return }
+#endif
+        guard !didPrepareFirstRecording, !modelState.localModels.isEmpty,
+              let local = viewModel.setupModel else { return }
+        didPrepareFirstRecording = true
+        viewModel.selectModel(local)
     }
 }
 

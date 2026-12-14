@@ -319,7 +319,7 @@ struct AudioControlView: View {
                 AudioPlaceholderView(
                     isTargeted: canReplaceMedia && contentViewModel.uiState.isTargeted,
                     openFiles: contentViewModel.selectFile,
-                    openStudio: { contentViewModel.uiState.showStudioImport = true }
+                    openStudio: { contentViewModel.uiState.studioImport = .init() }
                 )
                 .disabled(!canReplaceMedia)
             }
@@ -329,7 +329,7 @@ struct AudioControlView: View {
             // 하단 컨드롤러
             ControlsView(viewModel: contentViewModel)
         }
-        .onDrop(of: canReplaceMedia ? [UTType.fileURL.identifier] : [],
+        .onDrop(of: canReplaceMedia ? [UTType.fileURL.identifier, UTType.url.identifier] : [],
                 isTargeted: $contentViewModel.uiState.isTargeted) { providers in
             guard canReplaceMedia else { return false }
             contentViewModel.handleDroppedFiles(providers: providers)

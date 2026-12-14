@@ -42,6 +42,7 @@ struct ControlsView: View {
         if isBusy { return "Wait for the current task to finish." }
         if viewModel.audioState.importedAudioURL == nil { return "Import audio or video to start." }
         if !viewModel.canChangeModel || modelState.modelState == .loading ||
+            (modelState.modelState == .unloaded && (modelState.hasVisibleDownloadActivity || modelState.catalogLoadState.isLoading)) ||
             modelState.modelState == .prewarming || modelState.modelState == .downloading ||
             modelState.modelState == .unloading {
             return "Wait for the model to finish preparing."
@@ -61,7 +62,23 @@ struct ControlsView: View {
             Divider()
                 .padding(.vertical, 8)
 
-            if let startHint {
+            let setup = viewModel.setupModel
+            if let setup {
+                HStack(spacing: 6) {
+                    if modelState.localModels.isEmpty {
+                        Text("Recommended model")
+                        Text(verbatim: modelState.downloadSummary(for: setup))
+                            .layoutPriority(1)
+                    } else {
+                        Text(verbatim: modelState.displayName(for: setup))
+                    }
+                }
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .accessibilityIdentifier("transcription.setupSummary")
+            } else if let startHint {
                 Label(startHint, systemImage: "info.circle")
                     .font(.callout)
                     .foregroundStyle(.secondary)
@@ -79,17 +96,29 @@ struct ControlsView: View {
                     secondaryActions.labelStyle(.iconOnly)
                 }
                 Spacer(minLength: 0)
-                Button("Start Transcription") {
-                    guard let url = viewModel.audioState.importedAudioURL else { return }
-                    viewModel.transcribeFile(path: url.path)
-                    if viewModel.audioState.isTranscribing {
-                        viewModel.uiState.isTranscribingView = true
+                Group {
+                    if let setup {
+                        let installed = modelState.localModels.contains(setup)
+                        Button(installed ? LocalizedStringKey("Load Model") : "Download Model") {
+                            // A stale local choice must never become an unconfirmed download.
+                            guard viewModel.setupModel == setup, installed == modelState.localModels.contains(setup) else { return }
+                            viewModel.selectModel(setup)
+                        }
+                        .accessibilityIdentifier("transcription.prepareModel")
+                    } else {
+                        Button("Start Transcription") {
+                            guard let url = viewModel.audioState.importedAudioURL else { return }
+                            viewModel.transcribeFile(path: url.path)
+                            if viewModel.audioState.isTranscribing {
+                                viewModel.uiState.isTranscribingView = true
+                            }
+                        }
+                        .disabled(startHint != nil)
+                        .accessibilityIdentifier("Start Transcription")
                     }
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.large)
-                .disabled(startHint != nil)
-                .accessibilityIdentifier("Start Transcription")
                 .layoutPriority(1)
             }
             .disabled(isBusy)

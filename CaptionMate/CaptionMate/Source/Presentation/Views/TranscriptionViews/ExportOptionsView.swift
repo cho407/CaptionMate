@@ -61,6 +61,9 @@ final class SubtitleSavePanel: NSObject, NSOpenSavePanelDelegate {
             let type = format.utType
             panel?.allowedContentTypes = [type]
             panel?.currentContentType = type
+        }, editIssue: { [weak panel, weak viewModel] issue in
+            panel?.cancel(nil)
+            viewModel?.focusSubtitleIssue(issue)
         })
         .environment(\.locale, Locale(identifier: viewModel.appLanguage))
         .preferredColorScheme(viewModel.appTheme.colorScheme)
@@ -119,6 +122,7 @@ final class SubtitleSavePanel: NSObject, NSOpenSavePanelDelegate {
 struct ExportOptionsView: View {
     @ObservedObject var viewModel: ContentViewModel
     var formatChanged: ((SubtitleFileType) -> Void)?
+    var editIssue: ((SubtitleQualityIssue) -> Void)?
     @Environment(\.locale) private var locale
     @State private var frameRateDraft: String?
     @State private var position = 0
@@ -279,13 +283,23 @@ struct ExportOptionsView: View {
             Label("Frame rate must be between 1 and 240.", systemImage: "exclamationmark.circle")
                 .foregroundStyle(.red)
         } else if let preview {
-            if preview.hasBlockingIssues {
-                Label("Adjust the subtitle timing before export.", systemImage: "exclamationmark.circle")
-                    .foregroundStyle(.red)
-            } else if preview.cues.isEmpty {
+            let primaryIssue = preview.issueToEdit
+            if let issue = primaryIssue, let editIssue {
+                HStack(alignment: .firstTextBaseline) {
+                    Label(LocalizedStringKey(issue.message), systemImage: issue.severity == .error
+                          ? "exclamationmark.circle" : "exclamationmark.triangle")
+                        .foregroundStyle(issue.severity == .error ? Color.red : .orange)
+                    Spacer(minLength: 4)
+                    Button("Go to Segment \(issue.segmentIndex + 1)") { editIssue(issue) }
+                        .buttonStyle(.link)
+                        .help(Text(LocalizedStringKey(issue.suggestion)))
+                        .accessibilityIdentifier("transcription.fixExportIssue")
+                }
+            }
+            if preview.cues.isEmpty && !preview.hasBlockingIssues {
                 Text("All segments are empty.").foregroundStyle(.secondary)
             } else {
-                if preview.documentWarningCount > 0 {
+                if preview.documentWarningCount > 1 || (preview.documentWarningCount > 0 && primaryIssue?.kind == .longLine) {
                     Label("\(preview.documentWarningCount) warnings", systemImage: "exclamationmark.triangle")
                         .foregroundStyle(.secondary)
                 }

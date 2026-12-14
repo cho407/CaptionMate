@@ -282,6 +282,7 @@ struct ExportTests {
         #expect(plan.cues[0].text == shortToken)
         #expect(plan.cues[1].text == line.replacingOccurrences(of: " ", with: "\n"))
         #expect(plan.reviewIssues.filter { $0.kind == .longLine }.map(\.segmentIndex) == [1])
+        #expect(plan.issueToEdit?.segmentIndex == 1)
         #expect(plan.reviewIssues.filter { $0.kind != .longLine } == original.filter { $0.kind != .longLine })
         #expect(plan.request.documentIssues == original)
         let general = await request(input).prepare()
@@ -325,6 +326,21 @@ struct ExportTests {
             #expect(plan.segments[0].words == nil)
             #expect(plan.request.segments[0].words == words)
         }
+    }
+
+    @Test("The save panel goes to blocking timing before overlaps, and to overlaps before reading speed")
+    func correctionPriority() async throws {
+        let input = [
+            TranscriptionSegment(start: 0, end: 0.2, text: "Fast"),
+            TranscriptionSegment(start: 1, end: 2.5, text: "One"),
+            TranscriptionSegment(start: 2, end: 3, text: "Two"),
+        ]
+        let warning = await request(input).prepare()
+        #expect(warning?.issueToEdit?.kind == .overlappingTiming)
+        #expect(warning?.issueToEdit?.segmentIndex == 1)
+        let blocking = await request(input + [.init(start: 4, end: 4, text: "Invalid")]).prepare()
+        #expect(blocking?.issueToEdit?.kind == .invalidTiming)
+        #expect(blocking?.issueToEdit?.segmentIndex == 3)
     }
 
     @Test("An invalid caption blocks export even when another caption remains previewable")

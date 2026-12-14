@@ -49,7 +49,7 @@ struct TranscriptionQualityPicker: View {
             Button("Download") { viewModel.selectModel(model) }
             Button("Cancel", role: .cancel) {}
         } message: { model in
-            Text(verbatim: "\(state.displayName(for: model)) · \(size(model))")
+            Text(verbatim: state.downloadSummary(for: model))
         }
     }
 

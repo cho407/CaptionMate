@@ -86,6 +86,22 @@ struct QuickFixTests {
         #expect(model.uiState.focusedSubtitleSegmentIndex == 1)
     }
 
+    @Test("An out-of-order transcript shortens only the real overlap and keeps editor and speaker order")
+    func reorderedTiming() {
+        let model = editor([
+            .init(start: 4, end: 6, text: "Last"),
+            .init(start: 0, end: 3, text: "First"),
+            .init(start: 7, end: 9, text: "After"),
+            .init(start: 2, end: 4, text: "Second"),
+        ], speakers: [2, 0, 3, 1], filter: .warnings)
+        let plan = model.previewSubtitleQuickFixes(scope: .currentFilter)
+        #expect(plan.changes.map(\.originalIndex) == [1])
+        #expect(model.applySubtitleQualityQuickFixes(plan) == 1)
+        #expect(model.transcriptionState.confirmedSegments.map(\.end) == [6, 2, 9, 4])
+        #expect(model.transcriptionState.speakerAssignments.map { $0?.speakerID } == [2, 0, 3, 1])
+        #expect(!model.uiState.subtitleQualityIssues.contains { $0.kind == .overlappingTiming })
+    }
+
     @Test("Current filter cannot apply a hidden fix on the same cue or to an adjacent cue")
     func currentFilterRestrictsFixKinds() {
         let original = [

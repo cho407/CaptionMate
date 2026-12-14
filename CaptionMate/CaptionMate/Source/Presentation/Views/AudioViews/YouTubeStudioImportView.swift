@@ -20,8 +20,13 @@ struct YouTubeStudioImportView: View {
     let chooseFile: () -> Void
     @Environment(\.dismiss) private var dismiss
     @Environment(\.openURL) private var openURL
-    @State private var link = ""
+    @State private var link: String
     @State private var openFailed = false
+
+    init(link: String, chooseFile: @escaping () -> Void) {
+        _link = State(initialValue: link)
+        self.chooseFile = chooseFile
+    }
 
     var body: some View {
         let destination = YouTubeStudioLink.subtitlesURL(for: link)
@@ -29,9 +34,6 @@ struct YouTubeStudioImportView: View {
             VStack(alignment: .leading, spacing: 8) {
                 Text("studio.import.title")
                     .font(.title3.weight(.semibold))
-                Text("In YouTube Studio, download your video from Content or an SRT or VTT file from Subtitles. Choose the video to transcribe it or the subtitles to edit them.")
-            }
-            VStack(alignment: .leading, spacing: 8) {
                 Text("A link only opens Studio in your browser. CaptionMate doesn’t download videos.")
                     .foregroundStyle(.secondary)
                 TextField("YouTube video or Shorts link (optional)", text: $link)
@@ -57,6 +59,8 @@ struct YouTubeStudioImportView: View {
                 .accessibilityIdentifier("studio.openSubtitles")
             }
             Divider()
+            Text("In YouTube Studio, download your video from Content or an SRT or VTT file from Subtitles. Choose the video to transcribe it or the subtitles to edit them.")
+                .font(.callout)
             HStack {
                 Spacer()
                 Button("Cancel", role: .cancel) { dismiss() }

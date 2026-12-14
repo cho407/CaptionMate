@@ -245,6 +245,14 @@ struct SubtitleExportPlan: Sendable {
         hasInvalidTiming || reviewIssues.contains { $0.severity == .error }
     }
 
+    // Keep the shortcut on the source caption, not the emitted word or the sorted preview row.
+    var issueToEdit: SubtitleQualityIssue? {
+        reviewIssues.first { $0.severity == .error } ??
+            reviewIssues.first { $0.kind == .overlappingTiming } ??
+            reviewIssues.first { $0.kind == .longLine } ??
+            reviewIssues.first { $0.severity == .warning }
+    }
+
     fileprivate init(request: SubtitleExportRequest) {
         self.request = request
         // Editing uses the general-purpose checker. Only this output review uses final cue layout.
