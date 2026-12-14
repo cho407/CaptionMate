@@ -58,6 +58,12 @@ enum MediaImportService {
             UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true
         }
 
+        func validateProjectSource() throws {
+            try validate()
+            // Movies are checked after extraction, before the project link is committed.
+            if !isMovie { try MediaImportService.validateAudio(at: url) }
+        }
+
         func validate() throws {
             let host = url.host(percentEncoded: false) ?? ""
             guard url.isFileURL, host.isEmpty || host == "localhost",
@@ -65,6 +71,12 @@ enum MediaImportService {
                   try url.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile == true else {
                 throw MediaImportError.unreadableFile
             }
+        }
+    }
+
+    private static func validateAudio(at url: URL) throws {
+        guard let audio = try? AVAudioFile(forReading: url), audio.length > 0 else {
+            throw MediaImportError.unreadableFile
         }
     }
 
@@ -102,9 +114,7 @@ enum MediaImportService {
         }
         try Task.checkCancellation()
         try fileManager.setAttributes([.posixPermissions: 0o600], ofItemAtPath: output.path)
-        guard let audio = try? AVAudioFile(forReading: output), audio.length > 0 else {
-            throw MediaImportError.unreadableFile
-        }
+        try validateAudio(at: output)
         try Task.checkCancellation()
         prepared = true
         return output

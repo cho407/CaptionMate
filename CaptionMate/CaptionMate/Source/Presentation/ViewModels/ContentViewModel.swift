@@ -1166,7 +1166,7 @@ class ContentViewModel: ObservableObject {
         guard !isBatchTranscribing else { return false }
         let source = MediaImportService.Source(sourceAudioURL, needsSecurityScopedAccess: needsSecurityScopedAccess)
         do {
-            try source.validate()
+            try source.validateProjectSource()
             if source.isMovie {
                 prepareProjectMovie(source, relinking: id, showMessage: showMessage)
             } else {
@@ -1226,12 +1226,12 @@ class ContentViewModel: ObservableObject {
                 bookmarkDataIsStale: &isStale
             ) {
                 let source = MediaImportService.Source(url, needsSecurityScopedAccess: true)
-                if (try? source.validate()) != nil { return source }
+                if (try? source.validateProjectSource()) != nil { return source }
             }
         }
         guard let url = audioState.sourceAudioURL else { return nil }
         let source = MediaImportService.Source(url, needsSecurityScopedAccess: false)
-        return (try? source.validate()) != nil ? source : nil
+        return (try? source.validateProjectSource()) != nil ? source : nil
     }
 
     private func prepareProjectMovie(

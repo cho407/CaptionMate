@@ -1553,14 +1553,19 @@ struct ContentViewModelTests {
         #expect(FileManager.default.fileExists(atPath: secondURL.path) == !clearQueue)
     }
 
-    @Test("Unavailable original audio stays linked when subtitles are edited and saved") @MainActor
-    func testMissingOriginalAudioReferenceSurvivesSave() throws {
+    @Test("Offline or corrupt audio stays linked but cannot play when subtitles are edited and saved",
+          arguments: [false, true]) @MainActor
+    func testMissingOriginalAudioReferenceSurvivesSave(corrupt: Bool) throws {
         let root = FileManager.default.temporaryDirectory
             .appendingPathComponent("CaptionMateMissingAudio-\(UUID().uuidString)", isDirectory: true)
         defer { try? FileManager.default.removeItem(at: root) }
         let store = CaptionMateProjectStore(rootURL: root)
         let viewModel = ContentViewModel(projectStore: store)
         let missingURL = root.appendingPathComponent("temporarily-offline.wav")
+        if corrupt {
+            try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+            try Data("not a wav".utf8).write(to: missingURL)
+        }
         viewModel.audioState.sourceAudioURL = missingURL
         viewModel.transcriptionState.confirmedSegments = [
             TranscriptionSegment(start: 0, end: 1, text: "Saved"),
@@ -1750,7 +1755,11 @@ struct ContentViewModelTests {
         let sourceAudioURL = rootURL.appendingPathComponent("interview-original.wav")
         try FileManager.default.createDirectory(at: rootURL, withIntermediateDirectories: true)
         try Data("audio".utf8).write(to: audioURL)
-        try Data("source-audio".utf8).write(to: sourceAudioURL)
+        let format = try #require(AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1))
+        let buffer = try #require(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: 40_000))
+        buffer.frameLength = buffer.frameCapacity
+        buffer.floatChannelData?[0].initialize(repeating: 0, count: Int(buffer.frameLength))
+        try AVAudioFile(forWriting: sourceAudioURL, settings: format.settings).write(from: buffer)
 
         let store = CaptionMateProjectStore(rootURL: rootURL.appendingPathComponent("Projects", isDirectory: true))
         let viewModel = ContentViewModel(projectStore: store)
@@ -1833,8 +1842,27 @@ struct ContentViewModelTests {
         _ = restoredViewModel.saveCurrentProject(showMessage: false)
         #expect(try store.load(id: summary?.id ?? "").displayName == "Client Review")
 
+        let projectID = try #require(summary?.id)
+        let beforeRelink = try store.load(id: projectID)
+        restoredViewModel.updateTranscriptionSegmentText(at: 1, text: "Unsaved")
+        for name in ["corrupt.wav", "empty.wav"] {
+            let bad = rootURL.appendingPathComponent(name)
+            if name == "empty.wav" {
+                _ = try AVAudioFile(forWriting: bad, settings: format.settings)
+            } else {
+                try Data("not a wav".utf8).write(to: bad)
+            }
+            let accepted = restoredViewModel.relinkProjectAudio(id: projectID, to: bad, needsSecurityScopedAccess: false)
+            #expect(!accepted)
+            #expect(restoredViewModel.uiState.userMessage?.title == "Audio Relink Failed")
+            #expect(restoredViewModel.audioState.importedAudioURL == sourceAudioURL)
+            #expect(restoredViewModel.transcriptionState.confirmedSegments[1].text == "Unsaved")
+            #expect(restoredViewModel.hasUnsavedProjectChanges)
+            #expect(try store.load(id: projectID) == beforeRelink)
+        }
+        restoredViewModel.updateTranscriptionSegmentText(at: 1, text: "World again")
         let reconnectedAudioURL = rootURL.appendingPathComponent("interview-reconnected.wav")
-        try Data("reconnected-source-audio".utf8).write(to: reconnectedAudioURL)
+        try FileManager.default.copyItem(at: sourceAudioURL, to: reconnectedAudioURL)
         let reconnected = restoredViewModel.relinkProjectAudio(
             id: summary?.id ?? "",
             to: reconnectedAudioURL,
