@@ -26,6 +26,7 @@ import SwiftUI
 struct AudioPlaceholderView: View {
     let isTargeted: Bool
     let openFiles: () -> Void
+    let openStudio: () -> Void
     @Environment(\.isEnabled) private var isEnabled
     @State private var isHovering = false
 
@@ -43,23 +44,38 @@ struct AudioPlaceholderView: View {
                     .foregroundStyle(.secondary)
             }
             .multilineTextAlignment(.center)
-            Button(action: openFiles) {
-                HStack(spacing: 8) {
-                    Text("Import Files")
-                        .font(.headline)
-                    Text(verbatim: "⌘O")
-                        .font(.callout)
+            .allowsHitTesting(false)
+            HStack(spacing: 12) {
+                Button(action: openFiles) {
+                    HStack(spacing: 8) {
+                        Text("Import Files")
+                            .font(.headline)
+                        Text(verbatim: "⌘O")
+                            .font(.callout)
+                    }
                 }
+                .buttonStyle(.borderedProminent)
+                .accessibilityLabel("Import Files")
+                .accessibilityHint("Drop audio or video files, or one SRT or VTT file.")
+                .accessibilityIdentifier("Import File")
+
+                Button(action: openStudio) {
+                    Label("YouTube Link…", systemImage: "link")
+                }
+                .buttonStyle(.bordered)
+                .help("Import from YouTube Studio…")
+                .accessibilityIdentifier("studio.importButton")
             }
             .controlSize(.large)
-            .buttonStyle(.borderedProminent)
-            .accessibilityLabel("Import Files")
-            .accessibilityHint("Drop audio or video files, or one SRT or VTT file.")
-            .accessibilityIdentifier("Import File")
         }
         .padding(16)
         .frame(maxWidth: .infinity, maxHeight: .infinity)
-        .background(Color(nsColor: .controlBackgroundColor), in: outline)
+        .background {
+            outline.fill(Color(nsColor: .controlBackgroundColor))
+                .contentShape(Rectangle())
+                .onTapGesture(perform: openFiles)
+                .accessibilityHidden(true)
+        }
         .overlay {
             outline.strokeBorder(
                 highlighted ? Color.accentColor : Color(nsColor: .separatorColor),
@@ -67,8 +83,6 @@ struct AudioPlaceholderView: View {
             )
             .allowsHitTesting(false)
         }
-        .contentShape(Rectangle())
-        .onTapGesture(perform: openFiles)
         .onHover { isHovering = $0 }
         .padding(16)
     }

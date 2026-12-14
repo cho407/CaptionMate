@@ -305,9 +305,26 @@ final class InteractionTests: XCTestCase {
 
     @MainActor
     func testStudioLinkToLocalFile() throws {
+        let studio = app.buttons["studio.importButton"]
+        XCTAssertTrue(studio.wait(for: \.isHittable, toEqual: true, timeout: 5))
+        let files = app.buttons["Import File"]
+        XCTAssertFalse(studio.frame.intersects(files.frame))
+        XCTAssertEqual(studio.frame.midY, files.frame.midY, accuracy: 3)
+        let home = XCTAttachment(screenshot: app.windows.firstMatch.screenshot())
+        home.name = "Local and YouTube import choices"
+        home.lifetime = .keepAlways
+        add(home)
+
+        studio.click()
+        let link = app.element("studio.videoLink")
+        XCTAssertTrue(link.waitForExistence(timeout: 3))
+        XCTAssertFalse(app.buttons["CancelButton"].exists)
+        app.typeKey(.escape, modifierFlags: [])
+        XCTAssertTrue(link.waitForNonExistence(timeout: 3))
+        XCTAssertTrue(studio.wait(for: \.isHittable, toEqual: true, timeout: 5))
+
         app.menuBarItem(matchingTitles: ["File", "파일"]).click()
         app.menuItem(matchingTitles: ["Import from YouTube Studio…", "YouTube Studio에서 가져오기…"]).click()
-        let link = app.element("studio.videoLink")
         XCTAssertTrue(link.waitForExistence(timeout: 3))
         let open = app.element("studio.openSubtitles")
         XCTAssertFalse(open.isEnabled)

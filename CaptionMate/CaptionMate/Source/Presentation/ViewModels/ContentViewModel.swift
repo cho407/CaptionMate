@@ -2969,7 +2969,7 @@ class ContentViewModel: ObservableObject {
     // MARK: - 파일 선택 및 처리
 
     var canImportFiles: Bool {
-        !uiState.isFilePickerPresented && !isBatchTranscribing && !audioState.isTranscribing &&
+        !uiState.isFilePickerPresented && !uiState.showStudioImport && !isBatchTranscribing && !audioState.isTranscribing &&
             !isTranscriptionBusy && !isSpeakerDiarizationBusy && !isExporting
     }
 

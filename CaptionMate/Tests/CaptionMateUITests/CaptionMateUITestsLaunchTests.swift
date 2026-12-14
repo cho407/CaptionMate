@@ -62,6 +62,10 @@ final class CaptionMateUITestsLaunchTests: XCTestCase {
         let importButton = window.buttons["Import File"]
         XCTAssertTrue(importButton.waitForExistence(timeout: 5))
         XCTAssertEqual(importButton.label, title)
+        let studio = window.buttons["studio.importButton"]
+        XCTAssertTrue(studio.isHittable)
+        XCTAssertTrue(window.frame.contains(studio.frame))
+        XCTAssertFalse(studio.frame.intersects(importButton.frame))
         let ready = XCTNSPredicateExpectation(predicate: NSPredicate { _, _ in
             window.frame.contains(importButton.frame) && importButton.isHittable
         }, object: nil)

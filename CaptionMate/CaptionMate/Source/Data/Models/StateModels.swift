@@ -787,6 +787,7 @@ struct AudioState {
 
 struct UIState {
     var isFilePickerPresented: Bool = false
+    var showStudioImport: Bool = false
     var columnVisibility: NavigationSplitViewVisibility = .all
     var showComputeUnits: Bool = false
     var showAdvancedOptions: Bool = false

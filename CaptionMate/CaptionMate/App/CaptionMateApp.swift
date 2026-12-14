@@ -31,7 +31,6 @@ struct CaptionMateApp: App {
     @NSApplicationDelegateAdaptor(ProjectCloseGuard.self) private var projectCloseGuard
     @StateObject var contentViewModel: ContentViewModel = .init()
     @State private var showLegalInfo = false
-    @State private var showStudioImport = false
 
     var body: some Scene {
         Window("CaptionMate", id: "main") {
@@ -53,10 +52,10 @@ struct CaptionMateApp: App {
                 .onChange(of: contentViewModel.appLanguage) { _, _ in
                     refreshMenuBarLocalization()
                 }
-                .sheet(isPresented: $showStudioImport) {
+                .sheet(isPresented: $contentViewModel.uiState.showStudioImport) {
                     YouTubeStudioImportView {
                         guard let window = NSApp.mainWindow else { return }
-                        showStudioImport = false
+                        contentViewModel.uiState.showStudioImport = false
                         contentViewModel.presentImportPanel(on: window, subtitlesOnly: false)
                     }
                     .environment(\.locale, Locale(identifier: contentViewModel.appLanguage))
@@ -69,15 +68,17 @@ struct CaptionMateApp: App {
         .environment(\.locale, Locale(identifier: contentViewModel.appLanguage))
         .commands {
             CommandGroup(after: .newItem) {
-                let importBusy = !contentViewModel.canImportFiles || showStudioImport
+                let importBusy = !contentViewModel.canImportFiles
                 Button(localizedMenuBarText("Import File")) { contentViewModel.selectFile() }
                     .keyboardShortcut("o", modifiers: .command)
                     .disabled(importBusy)
                 Button(localizedMenuBarText("Open Subtitles…")) { contentViewModel.selectFile(subtitlesOnly: true) }
                     .keyboardShortcut("o", modifiers: [.command, .shift])
                     .disabled(importBusy)
-                Button(localizedMenuBarText("Import from YouTube Studio…")) { showStudioImport = true }
-                    .disabled(importBusy)
+                Button(localizedMenuBarText("Import from YouTube Studio…")) {
+                    contentViewModel.uiState.showStudioImport = true
+                }
+                .disabled(importBusy)
             }
             CommandGroup(replacing: .saveItem) {
                 Button(localizedMenuBarText("Save Project")) {

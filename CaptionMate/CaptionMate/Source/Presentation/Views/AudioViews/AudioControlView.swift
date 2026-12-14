@@ -318,7 +318,8 @@ struct AudioControlView: View {
             } else {
                 AudioPlaceholderView(
                     isTargeted: canReplaceMedia && contentViewModel.uiState.isTargeted,
-                    openFiles: contentViewModel.selectFile
+                    openFiles: contentViewModel.selectFile,
+                    openStudio: { contentViewModel.uiState.showStudioImport = true }
                 )
                 .disabled(!canReplaceMedia)
             }
