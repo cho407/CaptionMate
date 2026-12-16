@@ -64,3 +64,18 @@ Thumbs.db
 # CLI Tool
 **/GoogleService-Info.plist
 *.xcconfig
+
+# Local credentials and signing material
+.env
+.env.*
+!.env.example
+.netrc
+*.key
+*.pem
+*.p8
+*.p12
+*.pfx
+*.mobileprovision
+*.provisionprofile
+credentials.json
+secrets.json
