@@ -29,13 +29,19 @@ public protocol ResultWriting {
     func write(result: Transcript, to file: String, options: [String: Any]?) -> Result<String, Error>
 }
 
+enum SubtitleClock {
+    static func milliseconds(_ seconds: Float) -> Int {
+        Int((Double(seconds) * 1000).rounded())
+    }
+}
+
 public extension ResultWriting {
-    /// Preview and export truncate the fractional Float, not the total number of milliseconds.
     func formatTime(seconds: Float, alwaysIncludeHours: Bool, decimalMarker: String) -> String {
-        let hours = Int(seconds / 3600)
-        let minutes = Int(seconds.truncatingRemainder(dividingBy: 3600) / 60)
-        let wholeSeconds = Int(seconds.truncatingRemainder(dividingBy: 60))
-        let milliseconds = Int((seconds - floor(seconds)) * 1000)
+        let clock = SubtitleClock.milliseconds(seconds)
+        let hours = clock / 3_600_000
+        let minutes = clock / 60_000 % 60
+        let wholeSeconds = clock / 1000 % 60
+        let milliseconds = clock % 1000
         if alwaysIncludeHours || hours > 0 {
             return String(format: "%02d:%02d:%02d%@%03d", hours, minutes, wholeSeconds, decimalMarker, milliseconds)
         }
@@ -296,22 +302,25 @@ open class WriteFCPXML: ResultWriting {
         return (1000, Int((frameRate * 1000).rounded()))
     }
 
-    private func convertToFCPXMLTime(seconds: Float, minimumFrames: Int = 0) -> String {
-        let secondsDouble = max(0, Double(seconds))
-        if secondsDouble.rounded(.down) == secondsDouble, secondsDouble > 0 {
-            return "\(Int(secondsDouble))s"
-        }
+    private func frameNumber(_ seconds: Float) -> Int {
         let frame = frameDuration
-        let frames = max(minimumFrames, Int(floor(
-            secondsDouble * Double(frame.denominator) / Double(frame.numerator)
-        )))
-        return reducedSecondsString(numerator: frames * frame.numerator, denominator: frame.denominator)
+        return Int((Double(seconds) * Double(frame.denominator) / Double(frame.numerator)).rounded())
     }
 
-    /// A positive subtitle shorter than one frame must still produce a visible title.
+    private func time(frames: Int) -> String {
+        reducedSecondsString(numerator: frames * frameDuration.numerator, denominator: frameDuration.denominator)
+    }
+
+    // Snap absolute endpoints, not a separately rounded duration. At NTSC rates even whole
+    // seconds are off-grid. Preserve a positive sub-frame word for at least one frame.
+    private func frameRange(start: Float, end: Float) -> Range<Int> {
+        let first = frameNumber(start)
+        return first ..< max(first + 1, frameNumber(end))
+    }
+
     func titleTiming(start: Float, end: Float) -> (offset: String, duration: String) {
-        (convertToFCPXMLTime(seconds: start),
-         convertToFCPXMLTime(seconds: end - start, minimumFrames: 1))
+        let frames = frameRange(start: start, end: end)
+        return (time(frames: frames.lowerBound), time(frames: frames.count))
     }
 
     private func reducedSecondsString(numerator: Int, denominator: Int) -> String {
@@ -397,7 +406,7 @@ open class WriteFCPXML: ResultWriting {
             let wordEnd = segment.words?.lazy.map(\.end).filter { $0 <= Float(Int32.max) }.max()
             return max(segment.end, wordEnd ?? segment.end)
         }.max() ?? 60.0
-        let timelineDuration = convertToFCPXMLTime(seconds: latestSegmentEnd + 5.0)
+        let timelineDuration = time(frames: frameNumber(latestSegmentEnd) + frameNumber(5))
 
         // 프로젝트 시작 시간은 0초로 고정
         let tcStartString = "0s"
@@ -421,32 +430,28 @@ open class WriteFCPXML: ResultWriting {
                             tcStartString
                         )" tcFormat="NDF">
                             <spine>
+                        <gap name="CaptionMate" offset="0s" start="0s" duration="\(timelineDuration)">
         """
 
         var counter = 1
-
-        // 만약 첫 번째 세그먼트의 시작이 0초가 아니라면, gap clip을 삽입 (빈 텍스트 대신 <gap> 요소 사용)
-        let gapDurationStr = convertToFCPXMLTime(seconds: sortedSegments.first?.start ?? 0)
-        if gapDurationStr != "0s" {
-            let gapOffset = "0s" // 시작은 0초
-            xmlContent += """
-
-                                <gap offset="\(gapOffset)" duration="\(gapDurationStr)" start="\(
-                                    gapOffset
-                                )"/>
-            """
-        }
-
+        // A spine is magnetic: adjacent primary titles would close intentional silences.
+        // Anchor to one continuous gap and reuse an available connected lane.
+        var laneEnds: [Int] = []
         func appendTitle(start: Float, end: Float, text: String) {
-            let (startOffset, duration) = titleTiming(start: start, end: end)
+            let frames = frameRange(start: start, end: end)
+            let lane = laneEnds.firstIndex { $0 <= frames.lowerBound } ?? laneEnds.endIndex
+            if lane == laneEnds.endIndex { laneEnds.append(frames.upperBound) }
+            else { laneEnds[lane] = frames.upperBound }
+            let startOffset = time(frames: frames.lowerBound)
+            let duration = time(frames: frames.count)
             let textStyleId = "ts\(counter)"
             let segmentText = escapedXML(text)
             xmlContent += """
 
-                                <title name="Title\(counter)" offset="\(
+                                <title name="Title\(counter)" lane="\(lane + 1)" offset="\(
                                     startOffset
-                                )" ref="r2" duration="\(duration)" start="\(startOffset)">
-                                    <param name="Position" key="9999/10199/10201/1/100/101" value="0 -418.279"/>
+                                )" ref="r2" duration="\(duration)" start="0s">
+                                    <param name="Position" key="9999/10199/10201/1/100/101" value="0 \(-418.279 + Double(lane) * 90)"/>
                                     <param name="Alignment" key="9999/10199/10201/2/354/1002961760/401" value="1 (Center)"/>
                                     <param name="Alignment" key="9999/10199/10201/2/373" value="0 (Left) 2 (Bottom)"/>
                                     <param name="Out Sequencing" key="9999/10199/10201/4/10233/201/202" value="0 (To)"/>
@@ -478,6 +483,7 @@ open class WriteFCPXML: ResultWriting {
         }
 
         xmlContent += """
+                                </gap>
                             </spine>
                         </sequence>
                     </project>

@@ -162,8 +162,8 @@ struct SubtitleExportRequest: Equatable, Sendable {
     private func validTiming(start: Float, end: Float) -> Bool {
         // Writers convert seconds to integral time codes. Reject unrepresentable input before conversion.
         guard start >= 0, end > start, end <= Float(Int32.max) else { return false }
-        guard format == .srt || format == .vtt, floor(start) == floor(end) else { return true }
-        return Int((start - floor(start)) * 1000) < Int((end - floor(end)) * 1000)
+        guard format == .srt || format == .vtt else { return true }
+        return SubtitleClock.milliseconds(start) < SubtitleClock.milliseconds(end)
     }
 
     static func wrappedSubtitleText(

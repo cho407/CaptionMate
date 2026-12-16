@@ -56,7 +56,7 @@ struct ExportTests {
         }
     }
 
-    @Test("Subtitle files round-trip raw cue text and truncated word clocks across the hour",
+    @Test("Subtitle files round-trip raw cue text and millisecond word clocks across the hour",
           arguments: [SubtitleFileType.srt, .vtt])
     func roundTripSubtitles(format: SubtitleFileType) throws {
         let line = "<i>A&B</i>\n두 번째 줄"
@@ -69,19 +69,19 @@ struct ExportTests {
         ]
         let result = Transcript(text: line + " Two words", segments: segments, language: "en", timings: .init())
         let file = try write(result, format: format)
-        // Float(1.002) has a fractional part just below two milliseconds.
+        // A binary Float just below 1.002 must not lose another millisecond on each edit.
         if format == .srt {
-            #expect(file == "1\n00:00:01,001 --> 00:00:02,875\n\(line)\n\n" +
+            #expect(file == "1\n00:00:01,002 --> 00:00:02,875\n\(line)\n\n" +
                 "2\n00:59:59,500 --> 01:00:00,125\n Two\n\n" +
                 "3\n01:00:00,250 --> 01:00:00,875\nwords\n\n")
         } else {
-            #expect(file == "WEBVTT\n\n00:01.001 --> 00:02.875\n\(line)\n\n" +
+            #expect(file == "WEBVTT\n\n00:01.002 --> 00:02.875\n\(line)\n\n" +
                 "59:59.500 --> 01:00:00.125\n Two\n\n" +
                 "01:00:00.250 --> 01:00:00.875\nwords\n\n")
         }
         let cues = try SubtitleImport.parse(file, webVTT: format == .vtt)
         #expect(cues.map(\.text) == [line, " Two", "words"])
-        #expect(cues.map(\.start) == [1.001, 3599.5, 3600.25])
+        #expect(cues.map(\.start) == [1.002, 3599.5, 3600.25])
         #expect(cues.map(\.end) == [2.875, 3600.125, 3600.875])
     }
 
@@ -490,6 +490,56 @@ struct ExportTests {
         #expect(plan.hasInvalidTiming)
         #expect(plan.reviewIssues.filter { $0.severity == .error }.map(\.segmentIndex) == [0])
         #expect(plan.cues.map(\.text) == ["Valid"])
+    }
+
+    @Test("A second boundary must not collapse after rounding to the file's clock", arguments: [SubtitleFileType.srt, .vtt])
+    func millisecondCarry(format: SubtitleFileType) async throws {
+        let input = [
+            CaptionSegment(start: 0.9998, end: 1.0001, text: "Too short"),
+            CaptionSegment(start: 59.9998, end: 60.125, text: "At one minute"),
+        ]
+        let prepared = await request(input, format: format).prepare()
+        let plan = try #require(prepared)
+        #expect(plan.hasBlockingIssues)
+        let file = try write(plan, frameRate: 30)
+        let cues = try SubtitleImport.parse(file, webVTT: format == .vtt)
+        #expect(cues.map(\.text) == ["At one minute"])
+        #expect(cues.first?.start == 60)
+    }
+
+    @Test("Titles share snapped frame boundaries and overlapping titles have distinct connected lanes",
+          arguments: [23.976, 29.97, 59.94])
+    func connectedTitles(rate: Double) throws {
+        let segments = [
+            CaptionSegment(start: 1, end: 2, text: "First"),
+            CaptionSegment(start: 1, end: 1.25, text: "Second"),
+            CaptionSegment(start: 2, end: 3.9, text: "Adjacent"),
+            CaptionSegment(start: 120, end: 121, text: "After a gap"),
+        ]
+        let result = Transcript(text: "", segments: segments, language: "en")
+        let file = try write(result, format: .fcpxml, frameRate: rate)
+        let document = try XMLDocument(xmlString: file)
+        let gap = try #require(try document.nodes(forXPath: "//spine/gap").first as? XMLElement)
+        let titles = try gap.nodes(forXPath: "title").compactMap { $0 as? XMLElement }
+        try #require(titles.count == segments.count)
+        #expect(titles[0].attribute(forName: "lane")?.stringValue != titles[1].attribute(forName: "lane")?.stringValue)
+        func frames(_ node: XMLElement, _ key: String) throws -> Int {
+            let raw = try #require(node.attribute(forName: key)?.stringValue)
+            let parts = raw.dropLast().split(separator: "/").compactMap { Double($0) }
+            let seconds = try #require(parts.first) / (parts.count == 2 ? parts[1] : 1)
+            let position = seconds * (rate * 1001).rounded() / 1001
+            #expect(abs(position - position.rounded()) < 0.000001)
+            return Int(position.rounded())
+        }
+        let lastFrame = try frames(gap, "duration")
+        for (index, title) in titles.enumerated() {
+            let start = try frames(title, "offset")
+            let end = start + (try frames(title, "duration"))
+            #expect(abs(Double(start) - Double(segments[index].start) * rate) < 0.51)
+            #expect(end <= lastFrame && end > start)
+        }
+        let end = try frames(titles[0], "offset") + frames(titles[0], "duration")
+        #expect(try end == frames(titles[2], "offset"))
     }
 
     @Test("FCPXML never discards positive sub-frame words or emits a zero-duration title")
