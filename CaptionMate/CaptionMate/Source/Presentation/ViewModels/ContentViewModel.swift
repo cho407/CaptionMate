@@ -23,6 +23,7 @@
 
 import AppKit
 import AVFoundation
+import CaptionMateKit
 import Combine
 import CoreML
 import SpeakerKit
@@ -345,6 +346,9 @@ class ContentViewModel: ObservableObject {
     // MARK: - Published Properties
 
     @Published var whisperKit: WhisperKit?
+    private var nanoEngine: NanoEngine?
+    var isNanoLoaded: Bool { nanoEngine != nil }
+    @Published private(set) var transcriptionProgress: Progress?
 
     // 현재 실제로 로드된 모델 추적
     @Published var currentLoadedModel: String = ""
@@ -842,7 +846,8 @@ class ContentViewModel: ObservableObject {
         guard audioState.importedAudioURL != nil, canChangeModel, !isExporting,
               state.modelState == .unloaded, !state.hasVisibleDownloadActivity else { return nil }
         if !state.localModels.isEmpty {
-            return state.localModels.contains(selectedModel) ? selectedModel : state.localModels.first
+            if state.localModels.contains(selectedModel) { return selectedModel }
+            return state.localModels.first { $0 != NanoModelStore.id }
         }
         guard state.catalogLoadState == .ready else { return nil }
         return ModelCatalogService.qualityChoices(
@@ -1607,13 +1612,13 @@ class ContentViewModel: ObservableObject {
     }
 
     var isTranscriptionProgressVisible: Bool {
-        guard let whisperKit,
+        guard let transcriptionProgress,
               audioState.isTranscribing,
               let transcribeTask,
               !transcribeTask.isCancelled else {
             return false
         }
-        return whisperKit.progress.fractionCompleted < 1
+        return transcriptionProgress.fractionCompleted < 1
     }
 
     func cancelTranscription() {
@@ -1802,11 +1807,10 @@ class ContentViewModel: ObservableObject {
         modelManagementState.hasModelLoadError = false
         modelManagementState.modelLoadError = nil
         cancelActiveTranscriptionTask()
-        uiState.isTranscribingView = false
-        resetState()
-
+        // Unloading inference resources must not discard the open document.
         await whisperKit?.unloadModels()
         whisperKit = nil
+        nanoEngine = nil
         modelManagementState.modelState = .unloaded
         currentLoadedModel = ""
         print("Model release completed: \(selectedModel)")
@@ -1861,7 +1865,7 @@ class ContentViewModel: ObservableObject {
         activeModelLoadTaskID = taskID
 
         // 상태 초기화
-        modelManagementState.modelState = whisperKit == nil ? .loading : .unloading
+        modelManagementState.modelState = whisperKit == nil && !isNanoLoaded ? .loading : .unloading
 
         // 다운로드 진행률 초기화
         if redownload || !modelManagementState.localModels.contains(model) {
@@ -1903,6 +1907,12 @@ class ContentViewModel: ObservableObject {
                 return
             }
             self.modelManagementState.modelState = .loading
+
+            self.nanoEngine = nil
+            if model == NanoModelStore.id {
+                await self.loadNano(operationID: taskID)
+                return
+            }
 
             print("Selected model: \(model)")
             let computeOptions = self.getComputeOptions()
@@ -2129,13 +2139,42 @@ class ContentViewModel: ObservableObject {
         }
     }
 
+    private func loadNano(operationID: UUID) async {
+        do {
+            let directory = try ModelCatalogService.modelFolderURL(
+                for: NanoModelStore.id, in: modelManagementState.localModelPath
+            )
+            let engine = try await CancellableAudioWork.run {
+                try NanoModelStore.verify(at: directory)
+                return try NanoEngine(directory: directory)
+            }
+            try Task.checkCancellation()
+            guard activeModelLoadTaskID == operationID else { return }
+            nanoEngine = engine
+            publishModelLoadCompletion(model: NanoModelStore.id, modelState: .loaded, operationID: operationID)
+        } catch {
+            guard activeModelLoadTaskID == operationID else { return }
+            resetCancelledModelLoadState(operationID: operationID)
+            guard !Task.isCancelled else { return }
+            modelManagementState.hasModelLoadError = true
+            modelManagementState.modelLoadError = String(localized: "Could not load Nano. Delete it in Manage Models and download it again.")
+        }
+    }
+
     private func publishModelLoadCompletion(
         model: String,
         modelState: ModelState,
         operationID: UUID
     ) {
         guard activeModelLoadTaskID == operationID else { return }
-        modelManagementState.availableLanguages = Constants.languages.map(\.key).sorted()
+        if model == NanoModelStore.id {
+            // Whisper aliases (e.g. Mandarin and Chinese) share the same language token.
+            modelManagementState.availableLanguages = Self.transcriptionLanguageCodes.compactMap { name, code in
+                NanoModelStore.languages.contains(code) ? name : nil
+            }.sorted()
+        } else {
+            modelManagementState.availableLanguages = Constants.languages.keys.sorted()
+        }
         modelManagementState.modelState = modelState
         currentLoadedModel = model
         if selectedTask == "translate", !supportsTranslation { selectedTask = "transcribe" }
@@ -2151,6 +2190,7 @@ class ContentViewModel: ObservableObject {
     private func resetCancelledModelLoadState(operationID: UUID) {
         guard activeModelLoadTaskID == operationID else { return }
         whisperKit = nil
+        nanoEngine = nil
         currentLoadedModel = ""
         modelManagementState.modelState = .unloaded
     }
@@ -2666,9 +2706,10 @@ class ContentViewModel: ObservableObject {
 
                 let progressUpdateInterval: TimeInterval = 0.5
 
-                let modelFolder = try await WhisperKit.download(
+                let modelFolder = try await Self.downloadModelFiles(
                     variant: model,
                     from: repoName,
+                    localModelPath: localModelPath,
                     progressCallback: { [weak self] progress in
                         // Progress 콜백 활동 기록 (모든 콜백에서 기록)
                         Task { @MainActor [weak self] in
@@ -2930,6 +2971,16 @@ class ContentViewModel: ObservableObject {
         }
 
         requestModelDownloadCancellation(model)
+    }
+
+    private nonisolated static func downloadModelFiles(
+        variant: String, from repo: String, localModelPath: String, progressCallback: @escaping @Sendable (Progress) -> Void
+    ) async throws -> URL {
+        if variant == NanoModelStore.id {
+            let folder = try ModelCatalogService.modelFolderURL(for: variant, in: localModelPath)
+            return try await NanoModelStore.download(to: folder, report: progressCallback)
+        }
+        return try await WhisperKit.download(variant: variant, from: repo, progressCallback: progressCallback)
     }
 
     private func requestModelDownloadCancellation(
@@ -3452,17 +3503,7 @@ class ContentViewModel: ObservableObject {
 
     /// 오디오 파일 전사 진행
     func transcribeCurrentFile(path: String) async throws {
-        Logging.debug("Loading audio file: \(path)")
-        let loadingStart = Date()
-        let audioFileSamples = try await CancellableAudioWork.run {
-            try autoreleasepool {
-                try AudioProcessor.loadAudioAsFloatArray(fromPath: path)
-            }
-        }
-        try Task.checkCancellation()
-        Logging.debug("Loaded audio file in \(Date().timeIntervalSince(loadingStart)) seconds")
-
-        let transcription = try await transcribeAudioSamples(audioFileSamples)
+        let transcription = try await recognizeFile(path: path)
         try Task.checkCancellation()
         if isBatchTranscribing, transcription?.segments.contains(where: {
             $0.text.contains { !$0.isWhitespace }
@@ -3507,20 +3548,12 @@ class ContentViewModel: ObservableObject {
 
         try Task.checkCancellation()
         if shouldRunSpeakerDiarization {
-            await runSpeakerDiarizationIfEnabled(audioSamples: audioFileSamples)
+            await runSpeakerDiarizationIfEnabled(path: path)
         }
     }
 
-    private func runSpeakerDiarizationIfEnabled(audioSamples: [Float]) async {
-        guard enableSpeakerDiarization,
-              isSpeakerDiarizationAvailable,
-              !transcriptionState.confirmedSegments.isEmpty else {
-            return
-        }
-
-        guard let task = beginSpeakerDiarization(audioSamplesProvider: {
-            audioSamples
-        }) else { return }
+    private func runSpeakerDiarizationIfEnabled(path: String) async {
+        guard let task = analyzeSpeakers(path: path) else { return }
         await withTaskCancellationHandler {
             await task.value
         } onCancel: {
@@ -4163,10 +4196,14 @@ class ContentViewModel: ObservableObject {
 
         enableSpeakerDiarization = true
 
-        return beginSpeakerDiarization {
+        return analyzeSpeakers(path: audioURL.path)
+    }
+
+    private func analyzeSpeakers(path: String) -> Task<Void, Never>? {
+        beginSpeakerDiarization {
             try await CancellableAudioWork.run {
                 try autoreleasepool {
-                    try AudioProcessor.loadAudioAsFloatArray(fromPath: audioURL.path)
+                    try AudioProcessor.loadAudioAsFloatArray(fromPath: path)
                 }
             }
         }
@@ -4308,6 +4345,15 @@ class ContentViewModel: ObservableObject {
         } else if canPlayImportedAudio {
             seekToPosition(TimeInterval(transcriptionState.confirmedSegments[index].start))
         }
+    }
+
+    @discardableResult
+    func applyTranslation(_ draft: BilingualDraft) -> Bool {
+        guard draft.document === transcriptionResult, draft.original == transcriptionState.confirmedSegments,
+              !isTranscriptionBusy, !isBatchTranscribing, !isSpeakerDiarizationBusy, !isExporting,
+              let segments = draft.merged() else { return false }
+        replaceTranscriptionSegments(segments)
+        return true
     }
 
     func applyDictionary(_ dictionary: CaptionDictionary) {
@@ -4537,6 +4583,12 @@ class ContentViewModel: ObservableObject {
         maxLineLength: Int,
         maxLines: Int
     ) -> String {
+        // Explicit breaks (including bilingual pairs) are authored layout, not wrapping hints.
+        if text.contains(where: \.isNewline) {
+            return text.split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }.joined(separator: "\n")
+        }
         guard text.contains(where: \.isWhitespace) else { return text }
         var wrapped = ""
         var length = 0
@@ -4560,8 +4612,22 @@ class ContentViewModel: ObservableObject {
         return wrapped
     }
 
-    /// 오디오 샘플 전사
-    func transcribeAudioSamples(_ samples: [Float]) async throws -> TranscriptionResult? {
+    func recognizeFile(path: String) async throws -> TranscriptionResult? {
+        let progress = Progress(totalUnitCount: 0)
+        transcriptionProgress = progress
+        defer { transcriptionProgress = nil }
+        if let nanoEngine {
+            let code = Constants.languages[selectedLanguage]
+            let language = isAutoLanguageEnable ? nil : code.flatMap { NanoModelStore.languages.contains($0) ? $0 : nil }
+            progress.totalUnitCount = max(1, Int64(audioState.totalDuration * 16_000))
+            return try await NanoTranscriptionService.transcribe(
+                path: path, engine: nanoEngine, language: language,
+                start: transcriptionState.lastConfirmedSegmentEndSeconds, progress: progress
+            ) { [weak self] preview in
+                guard let self, self.enableDecoderPreview, !Task.isCancelled else { return }
+                self.transcriptionState.currentText = preview
+            }
+        }
         guard let whisperKit else {
             throw WhisperError.transcriptionFailed("Transcription model is not loaded.")
         }
@@ -4589,15 +4655,9 @@ class ContentViewModel: ObservableObject {
             chunkingStrategy: chunkingStrategy
         )
         let decodingCallback = makeDecodingCallback()
-        let transcriptionResults = try await WhisperTranscriptionService.transcribe(
-            samples: samples,
-            using: whisperKit,
-            options: options,
-            callback: decodingCallback
+        return try await WhisperTranscriptionService.transcribeFile(
+            path: path, using: whisperKit, options: options, progress: progress, callback: decodingCallback
         )
-        let result = TranscriptionUtilities.mergeTranscriptionResults(transcriptionResults)
-        WhisperTranscriptionService.trimPadding(in: result, sampleCount: samples.count)
-        return result
     }
 
     private func makeDecodingCallback() -> TranscriptionCallback {
@@ -5225,6 +5285,16 @@ class ContentViewModel: ObservableObject {
                     detail += "\n\(url.lastPathComponent)"
                 }
                 showUserMessage(.success, title: "Export Complete", detail: detail)
+                if exporter == nil, options.openInFinalCut, options.format == .fcpxml, !Task.isCancelled {
+                    do {
+                        guard let app = SubtitleExportOptions.finalCutURL else { throw CocoaError(.fileNoSuchFile) }
+                        _ = try await NSWorkspace.shared.open([exportURL], withApplicationAt: app,
+                                                               configuration: NSWorkspace.OpenConfiguration())
+                    } catch {
+                        showUserMessage(.warning, title: "Saved, but Final Cut Pro could not open the file.",
+                                        detail: exportURL.path, autoDismissAfter: nil)
+                    }
+                }
             } catch {
                 showUserMessage(
                     .warning,
@@ -5320,6 +5390,10 @@ class ContentViewModel: ObservableObject {
                 let localNames = localFolders.map(\.name)
                 self.modelManagementState.localModelPath = localSnapshot.directoryURL.path
                 self.modelManagementState.localModels = localNames
+                if !localNames.contains(NanoModelStore.id) {
+                    self.modelManagementState.modelSizes[NanoModelStore.id] = NanoModelStore.bytes
+                    self.modelManagementState.modelSizeSources[NanoModelStore.id] = .remote
+                }
 
                 for folder in localFolders {
                     self.modelManagementState.modelSizes[folder.name] = folder.size
@@ -5441,7 +5515,12 @@ class ContentViewModel: ObservableObject {
 
     private func mergedModelList(localModels: [String], remoteModels: [String]) -> [String] {
         var seenModels: Set<String> = []
-        return (localModels + remoteModels).filter { model in
+        #if arch(arm64)
+        let additional = [NanoModelStore.id]
+        #else
+        let additional: [String] = []
+        #endif
+        return (localModels + additional + remoteModels).filter { model in
             seenModels.insert(model).inserted
         }
     }

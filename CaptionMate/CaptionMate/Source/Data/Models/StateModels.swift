@@ -786,6 +786,7 @@ class ModelManagementState: ObservableObject {
     }
 
     func displayName(for model: String) -> String {
+        if model == NanoModelStore.id { return NanoModelStore.name }
         return model.components(separatedBy: "_").dropFirst().joined(separator: " ")
             .replacingOccurrences(of: "-", with: " ")
     }

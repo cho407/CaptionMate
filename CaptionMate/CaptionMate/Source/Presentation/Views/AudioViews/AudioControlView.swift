@@ -431,9 +431,9 @@ private struct BatchQueueView: View {
             }
             .lineLimit(1)
 
-            if viewModel.isBatchTranscribing, let kit = viewModel.whisperKit,
+            if viewModel.isBatchTranscribing, let progress = viewModel.transcriptionProgress,
                viewModel.isTranscriptionProgressVisible {
-                ProgressView(kit.progress)
+                ProgressView(progress)
                     .progressViewStyle(.linear)
                     .labelsHidden()
             }

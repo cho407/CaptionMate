@@ -81,77 +81,79 @@ struct SettingsView: View {
                         CaptionDictionaryView(viewModel: viewModel, manageOnly: true)
                     }
 
-                    Divider()
+                    if !viewModel.isNanoLoaded {
+                        Divider()
 
-                    DisclosureGroup(isExpanded: $showExpertOptions) {
-                        VStack(spacing: 16) {
-                            SettingRow(
-                                title: "Word Timestamps",
-                                infoKey: "info.word_timestamps"
-                            ) {
-                                Toggle("Word Timestamps", isOn: $viewModel.collectWordTimings).labelsHidden()
-                            }
-                            SettingRow(title: "Show Decoder Preview", infoKey: "info.show_decoder_preview") {
-                                Toggle("Show Decoder Preview", isOn: $viewModel.enableDecoderPreview).labelsHidden()
-                            }
-                            GroupBox {
-                                VStack(spacing: 12) {
-                                    SettingRow(title: "Prompt Prefill", infoKey: "info.prompt_prefill") {
-                                        Toggle("Prompt Prefill", isOn: $viewModel.enablePromptPrefill).labelsHidden()
-                                    }
-                                    SettingRow(title: "Model Special Tokens", infoKey: nil) {
-                                        Toggle("Model Special Tokens", isOn: $viewModel.enableSpecialCharacters).labelsHidden()
-                                    }
-                                    settingSlider("Starting Temperature", info: "info.starting_temperature",
-                                                  value: $viewModel.temperatureStart, range: 0 ... 1, step: 0.1)
-                                    settingSlider("Max Fallback Count", info: "info.max_fallback_count",
-                                                  value: $viewModel.fallbackCount, range: 0 ... 5, step: 1)
-                                    settingSlider(
-                                        "Max Tokens Per Loop", info: "info.max_tokens_per_loop",
-                                        value: Binding(
-                                            get: { Double(viewModel.sampleLength) },
-                                            set: { viewModel.sampleLength = Int($0) }
-                                        ),
-                                        range: 1 ... Double(tokenLimit), step: 1
-                                    )
+                        DisclosureGroup(isExpanded: $showExpertOptions) {
+                            VStack(spacing: 16) {
+                                SettingRow(
+                                    title: "Word Timestamps",
+                                    infoKey: "info.word_timestamps"
+                                ) {
+                                    Toggle("Word Timestamps", isOn: $viewModel.collectWordTimings).labelsHidden()
                                 }
-                                .padding(8)
-                            } label: {
-                                Label("decoding_quality", systemImage: "slider.horizontal.3")
-                            }
-
-                            GroupBox {
-                                VStack(spacing: 12) {
-                                    SettingRow(title: "Chunking Strategy", infoKey: "info.chunking_strategy") {
-                                        Picker("Chunking Strategy", selection: $viewModel.chunkingStrategy) {
-                                            Text("None").tag(ChunkingStrategy.none)
-                                            Text("VAD").tag(ChunkingStrategy.vad)
+                                SettingRow(title: "Show Decoder Preview", infoKey: "info.show_decoder_preview") {
+                                    Toggle("Show Decoder Preview", isOn: $viewModel.enableDecoderPreview).labelsHidden()
+                                }
+                                GroupBox {
+                                    VStack(spacing: 12) {
+                                        SettingRow(title: "Prompt Prefill", infoKey: "info.prompt_prefill") {
+                                            Toggle("Prompt Prefill", isOn: $viewModel.enablePromptPrefill).labelsHidden()
                                         }
-                                        .labelsHidden()
-                                        .frame(width: 160)
+                                        SettingRow(title: "Model Special Tokens", infoKey: nil) {
+                                            Toggle("Model Special Tokens", isOn: $viewModel.enableSpecialCharacters).labelsHidden()
+                                        }
+                                        settingSlider("Starting Temperature", info: "info.starting_temperature",
+                                                      value: $viewModel.temperatureStart, range: 0 ... 1, step: 0.1)
+                                        settingSlider("Max Fallback Count", info: "info.max_fallback_count",
+                                                      value: $viewModel.fallbackCount, range: 0 ... 5, step: 1)
+                                        settingSlider(
+                                            "Max Tokens Per Loop", info: "info.max_tokens_per_loop",
+                                            value: Binding(
+                                                get: { Double(viewModel.sampleLength) },
+                                                set: { viewModel.sampleLength = Int($0) }
+                                            ),
+                                            range: 1 ... Double(tokenLimit), step: 1
+                                        )
                                     }
-                                    settingSlider("Workers", info: "info.workers",
-                                                  value: $viewModel.concurrentWorkerCount, range: 1 ... 8, step: 1)
-                                    Button {
-                                        viewModel.applyRecommendedPerformanceSettings()
-                                    } label: {
-                                        Label("Auto Tune Performance", systemImage: "wand.and.stars")
-                                    }
+                                    .padding(8)
+                                } label: {
+                                    Label("decoding_quality", systemImage: "slider.horizontal.3")
                                 }
-                                .padding(8)
-                            } label: {
-                                Label("performance", systemImage: "speedometer")
-                            }
 
-                            ComputeUnitsView(viewModel: viewModel)
-                                .disabled(!viewModel.canChangeModel)
-                                .accessibilityIdentifier("settings.computeUnits")
+                                GroupBox {
+                                    VStack(spacing: 12) {
+                                        SettingRow(title: "Chunking Strategy", infoKey: "info.chunking_strategy") {
+                                            Picker("Chunking Strategy", selection: $viewModel.chunkingStrategy) {
+                                                Text("None").tag(ChunkingStrategy.none)
+                                                Text("VAD").tag(ChunkingStrategy.vad)
+                                            }
+                                            .labelsHidden()
+                                            .frame(width: 160)
+                                        }
+                                        settingSlider("Workers", info: "info.workers",
+                                                      value: $viewModel.concurrentWorkerCount, range: 1 ... 8, step: 1)
+                                        Button {
+                                            viewModel.applyRecommendedPerformanceSettings()
+                                        } label: {
+                                            Label("Auto Tune Performance", systemImage: "wand.and.stars")
+                                        }
+                                    }
+                                    .padding(8)
+                                } label: {
+                                    Label("performance", systemImage: "speedometer")
+                                }
+
+                                ComputeUnitsView(viewModel: viewModel)
+                                    .disabled(!viewModel.canChangeModel)
+                                    .accessibilityIdentifier("settings.computeUnits")
+                            }
+                            .padding(.top, 12)
+                        } label: {
+                            Button("Advanced Settings") { showExpertOptions.toggle() }
+                                .buttonStyle(.plain)
+                                .accessibilityIdentifier("settings.advancedDisclosure")
                         }
-                        .padding(.top, 12)
-                    } label: {
-                        Button("Advanced Settings") { showExpertOptions.toggle() }
-                            .buttonStyle(.plain)
-                            .accessibilityIdentifier("settings.advancedDisclosure")
                     }
 
                     if let version = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String,

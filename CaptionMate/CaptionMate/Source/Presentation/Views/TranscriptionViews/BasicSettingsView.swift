@@ -29,7 +29,9 @@ enum TranscriptionLanguageSelection {
         selectedLanguage: String,
         availableLanguages: [String]
     ) -> String? {
-        availableLanguages.contains(selectedLanguage) ? selectedLanguage : nil
+        if availableLanguages.contains(selectedLanguage) { return selectedLanguage }
+        guard let code = Constants.languages[selectedLanguage] else { return nil }
+        return availableLanguages.first { Constants.languages[$0] == code }
     }
 }
 
@@ -69,7 +71,7 @@ struct BasicSettingsView: View {
     }
 
     private var supportsLanguageSelection: Bool {
-        modelState.modelState == .loaded && viewModel.whisperKit?.modelVariant.isMultilingual == true
+        modelState.modelState == .loaded && (viewModel.isNanoLoaded || viewModel.whisperKit?.modelVariant.isMultilingual == true)
     }
 
     var body: some View {

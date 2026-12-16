@@ -547,6 +547,10 @@ struct ModelRowView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(viewModel.modelManagementState.displayName(for: model))
                         .font(.subheadline.weight(.medium))
+                    if model == NanoModelStore.id {
+                        Text("Core ML · 14 languages · Cohere / Symphonics")
+                            .font(.caption2).foregroundStyle(.secondary)
+                    }
 
                     if viewModel.modelManagementState.isCancelling(model: model) {
                         LoadingDotsView(text: "Cancelling")

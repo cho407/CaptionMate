@@ -70,6 +70,7 @@ struct TranscriptionModeHeader: View {
     let edit: () -> Void
     let find: () -> Void
     @Environment(\.undoManager) private var undoManager
+    @State private var showTranslation = false
 
     private var title: LocalizedStringKey {
         if viewModel.transcriptionState.speakerDiarization.isRunning {
@@ -131,10 +132,30 @@ struct TranscriptionModeHeader: View {
                 }
                 Spacer()
                 if !viewModel.uiState.isSubtitleEditing && !viewModel.transcriptionState.confirmedSegments.isEmpty {
-                    Text("Click text to edit")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .lineLimit(1)
+                    ViewThatFits(in: .horizontal) {
+                        Text("Click text to edit")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                        Color.clear.frame(width: 0, height: 0)
+                    }
+                    .layoutPriority(-1)
+                }
+                Button { showTranslation = true } label: {
+                    let label = Label("Bilingual subtitles", systemImage: "character.bubble")
+                    ViewThatFits(in: .horizontal) {
+                        label.fixedSize()
+                        label.labelStyle(.iconOnly)
+                    }
+                }
+                .help("Bilingual subtitles")
+                .accessibilityIdentifier("transcription.bilingual")
+                .disabled(viewModel.isSpeakerDiarizationBusy || viewModel.isBatchTranscribing || viewModel.isExporting ||
+                    viewModel.transcriptionResult == nil || viewModel.transcriptionState.confirmedSegments.isEmpty)
+                .sheet(isPresented: $showTranslation) {
+                    if let document = viewModel.transcriptionResult {
+                        BilingualSubtitleView(viewModel: viewModel, document: document)
+                    }
                 }
                 Button(action: find) {
                     Label("Find", systemImage: "magnifyingglass").labelStyle(.iconOnly)

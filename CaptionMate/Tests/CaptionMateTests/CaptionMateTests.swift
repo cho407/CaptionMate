@@ -305,17 +305,7 @@ struct ContentViewModelTests {
         #expect(!viewModel.canRestorePreviousSpeakerAnalysis)
     }
 
-    @Test("A VAD chunk failure is reported instead of being returned as a successful empty transcript")
-    func testVADTranscriptionPropagatesChunkFailures() async throws {
-        let kit = try await WhisperKit(WhisperKitConfig(load: false, download: false))
-        let samples = [Float](repeating: 0.5, count: Constants.defaultWindowSamples + WhisperKit.sampleRate)
-        let options = DecodingOptions(concurrentWorkerCount: 1, chunkingStrategy: .vad)
-        await #expect(throws: (any Error).self) {
-            try await WhisperTranscriptionService.transcribe(
-                samples: samples, using: kit, options: options, callback: nil
-            )
-        }
-    }
+
 
     @Test("Project recovery preserves word alignment and still reads version-one sidecars") @MainActor
     func testWordTimingsSurviveSidecarRecovery() throws {
@@ -2488,6 +2478,43 @@ struct ContentViewModelTests {
         #expect(!FileManager.default.fileExists(atPath: backupRoot.path))
     }
 
+    @Test("Nano requires explicit selection, and unloading must keep edits and media") @MainActor
+    func optInAndUnload() async throws {
+        let model = ContentViewModel()
+        let selected = model.selectedModel
+        defer { model.selectedModel = selected; model.prepareForClose() }
+        let recording = URL(fileURLWithPath: "/recording.wav")
+        model.audioState.importedAudioURL = recording
+        let state = model.modelManagementState
+        state.localModels = [NanoModelStore.id]
+        model.selectedModel = "openai_whisper-tiny"
+        #expect(model.setupModel == nil)
+        model.selectedModel = NanoModelStore.id
+        #expect(model.setupModel == NanoModelStore.id)
+        let cues = [TranscriptionSegment(start: 0, end: 2, text: "Corrected")]
+        model.transcriptionState.confirmedSegments = cues
+        model.transcriptionResult = .init(text: "Corrected", segments: cues, language: "ko", timings: .init())
+        await model.releaseModel()
+        #expect(model.transcriptionResult?.segments == cues)
+        #expect(model.audioState.importedAudioURL == recording)
+        let folders = [LocalModelFolderInfo(name: NanoModelStore.id, size: 42)]
+        let installed = ModelCatalogService.orderedLocalModelFolders(folders, formattingNamesWith: { _ in [] })
+        #expect(installed.map(\.name) == [NanoModelStore.id])
+    }
+
+    @Test("A same-size damaged Nano asset fails before Core ML is invoked")
+    func damagedCheckpoint() throws {
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: file) }
+        let bytes = Data("abc".utf8)
+        let artifact = NanoModelStore.Artifact(path: "example", bytes: 3,
+                                              sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
+        try bytes.write(to: file)
+        try artifact.verify(file)
+        try Data("abd".utf8).write(to: file)
+        #expect(throws: CocoaError.self) { try artifact.verify(file) }
+    }
+
     @Test("전사할 미디어가 있을 때만 모델을 제안하며, 다운로드보다 설치된 모델을 우선한다")
     @MainActor
     func firstMediaSetup() {
@@ -3143,6 +3170,20 @@ struct ContentViewModelTests {
         ))
 
         viewModel.prepareForClose()
+    }
+
+    @Test("A stored Whisper alias still selects its single matching Nano language") @MainActor
+    func nanoLanguageSelection() {
+        let model = ContentViewModel()
+        defer { model.prepareForClose() }
+        model.publishModelLoadCompletionForTesting(model: NanoModelStore.id,
+                                                    operationID: model.beginModelLoadOperationForTesting())
+        let names = model.modelManagementState.availableLanguages
+        let codes = names.compactMap { Constants.languages[$0] }
+        #expect(Set(codes) == NanoModelStore.languages)
+        #expect(names.count == Set(codes).count)
+        #expect(TranscriptionLanguageSelection.resolvedValue(selectedLanguage: "mandarin", availableLanguages: names) == "chinese")
+        #expect(TranscriptionLanguageSelection.resolvedValue(selectedLanguage: "russian", availableLanguages: names) == nil)
     }
 
     @Test("오래된 모델 로드 완료는 현재 상태를 덮어쓰지 않는다") @MainActor

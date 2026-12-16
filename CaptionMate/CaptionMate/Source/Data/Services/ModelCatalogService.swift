@@ -133,6 +133,7 @@ enum ModelCatalogService {
     // A stopped download can leave configuration files and empty model bundles.
     // Check the runtime inputs without compiling or mapping weights during discovery.
     static func hasModelComponents(at folder: URL, fileManager: FileManager = .default) -> Bool {
+        if folder.lastPathComponent == NanoModelStore.id { return NanoModelStore.isInstalled(at: folder) }
         func nonempty(_ file: URL) -> Bool {
             guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else { return false }
             return values.isRegularFile == true && (values.fileSize ?? 0) > 0
@@ -161,7 +162,10 @@ enum ModelCatalogService {
             uniquingKeysWith: { first, _ in first }
         )
 
-        return formatter(folders.map(\.name)).compactMap { foldersByName[$0] }
+        let whisper = formatter(folders.map(\.name).filter { $0 != NanoModelStore.id })
+        var ordered = whisper.compactMap { foldersByName[$0] }
+        if let nano = foldersByName[NanoModelStore.id] { ordered.append(nano) }
+        return ordered
     }
 
     static func modelFolderURL(for model: String, in localModelPath: String) throws -> URL {
@@ -205,6 +209,7 @@ enum ModelCatalogService {
     }
 
     static func estimatedDownloadSize(for model: String) -> Int64 {
+        if model == NanoModelStore.id { return NanoModelStore.bytes }
         if let encodedSize = sizeEncodedInModelName(model) {
             return encodedSize
         }

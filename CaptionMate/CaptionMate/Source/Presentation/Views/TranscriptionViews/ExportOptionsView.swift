@@ -266,6 +266,10 @@ struct ExportOptionsView: View {
                 Toggle("Export Speaker Labels", isOn: $viewModel.exportOptions.includeLabels)
                     .accessibilityIdentifier("transcription.exportSpeakerLabelsToggle")
             }
+            if viewModel.exportOptions.format == .fcpxml, SubtitleExportOptions.finalCutURL != nil {
+                Toggle("Open in Final Cut Pro after export", isOn: $viewModel.exportOptions.openInFinalCut)
+                    .accessibilityIdentifier("subtitleReview.openFinalCut")
+            }
             Toggle("Show in Finder after export", isOn: $viewModel.exportOptions.revealInFinder)
                 .accessibilityIdentifier("subtitleReview.revealInFinder")
             if formatChanged != nil {

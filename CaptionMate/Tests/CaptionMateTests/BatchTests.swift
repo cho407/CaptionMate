@@ -32,7 +32,7 @@ private final class SyntheticBatchModel: ContentViewModel {
     var attempts: [Int] = []
     var decode: (Int) throws -> String? = { "Cue \($0)" }
 
-    override func transcribeAudioSamples(_ samples: [Float]) async throws -> TranscriptionResult? {
+    override func recognizeFile(path: String) async throws -> TranscriptionResult? {
         let index = try #require(currentBatchIndex)
         attempts.append(index)
         guard let text = try decode(index) else { return nil }

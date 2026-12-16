@@ -107,8 +107,10 @@ struct ExportTests {
         #expect(options.frameRateIsValid)
         #expect(options.preset == .shorts)
         #expect(options.frameRate == 30)
+        options.openInFinalCut = true
         options.editFrameRate("0", locale: locale)
         options.chooseFormat(.srt)
+        #expect(!options.openInFinalCut)
         #expect(options.frameRateIsValid)
     }
 
@@ -209,6 +211,54 @@ struct ExportTests {
         }
         #expect(viewModel.uiState.userMessage?.kind == .error)
         #expect(!viewModel.isExporting)
+    }
+
+    @Test("Paired translations survive output, undo and stale preview rejection") @MainActor
+    func pairedCaptions() async throws {
+        let model = ContentViewModel()
+        defer { model.prepareForClose() }
+        let original = [
+            TranscriptionSegment(start: 0.0005, end: 2, text: "Hello", words: [
+                .init(word: "Hello", tokens: [1], start: 0.2, end: 1, probability: 0.9),
+            ]),
+            TranscriptionSegment(start: 2, end: 4, text: "Goodbye"),
+        ]
+        let document = TranscriptionResult(text: "Hello Goodbye", segments: original, language: "en", timings: .init())
+        model.transcriptionResult = document
+        model.transcriptionState.confirmedSegments = original
+        model.transcriptionState.speakerAssignments = [.init(speakerID: 3), nil]
+        let manager = UndoManager()
+        manager.groupsByEvent = false
+        model.subtitleUndoManager = manager
+        var draft = BilingualDraft(document: document, original: original)
+        let cues = try SubtitleImport.parse("1\n00:00:00,000 --> 00:00:02,000\n안녕\n\n2\n00:00:02,000 --> 00:00:04,000\n잘 가", webVTT: false)
+        #expect(throws: CocoaError.self) { try draft.paired(with: Array(cues.prefix(1))) }
+        #expect(throws: CocoaError.self) { try draft.paired(with: cues.reversed()) }
+        let fileDraft = try draft.paired(with: cues)
+        try draft.add("잘 가", at: 1)
+        #expect(!model.applyTranslation(draft))
+        #expect(throws: CocoaError.self) { try draft.add("Overwritten", at: 1) }
+        try draft.add("안녕", at: 0)
+        #expect(draft.merged() == fileDraft.merged())
+        manager.beginUndoGrouping()
+        #expect(model.applyTranslation(draft))
+        manager.endUndoGrouping()
+        #expect(!model.applyTranslation(draft))
+        #expect(document.segments.first?.words == nil)
+        #expect(document.segments.map(\.text) == ["Hello\n안녕", "Goodbye\n잘 가"])
+        #expect(model.speakerAssignment(forSegmentAt: 0)?.speakerID == 3)
+        for format in [SubtitleFileType.srt, .vtt, .fcpxml] {
+            let prepared = await request(document.segments, format: format, words: true).prepare()
+            let plan = try #require(prepared)
+            let file = try write(plan, frameRate: 30)
+            #expect(file.contains("Hello\n안녕"))
+            #expect(file.contains("Goodbye\n잘 가"))
+        }
+        manager.undo()
+        #expect(document.segments == original)
+        model.transcriptionResult = .init(text: document.text, segments: original, language: "en", timings: .init())
+        #expect(!model.applyTranslation(fileDraft))
+        #expect(model.transcriptionState.confirmedSegments == original)
     }
 
     @Test("Preview navigates precisely the captions emitted by the selected writer", arguments: SubtitleFileType.allCases)

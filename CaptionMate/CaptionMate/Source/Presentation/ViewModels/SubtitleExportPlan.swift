@@ -14,6 +14,7 @@
 //  limitations under the License.
 //
 
+import AppKit
 import Foundation
 import WhisperKit
 
@@ -25,6 +26,11 @@ struct SubtitleExportOptions: Equatable, Sendable {
     var includeLabels: Bool
     var wordOutput: Bool
     var revealInFinder: Bool
+    var openInFinalCut = false
+
+    @MainActor static var finalCutURL: URL? {
+        NSWorkspace.shared.urlForApplication(withBundleIdentifier: "com.apple.FinalCut")
+    }
     private(set) var invalidFrameRateInput = false
 
     // Legacy YouTube projects use the General layout and rate. Keep their stored key on round-trip.
@@ -61,6 +67,7 @@ struct SubtitleExportOptions: Equatable, Sendable {
     }
 
     mutating func chooseFormat(_ format: SubtitleFileType) {
+        if format != self.format { openInFinalCut = false }
         self.format = format
         invalidFrameRateInput = false
     }

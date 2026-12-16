@@ -61,7 +61,7 @@ CaptionMate follows the MVVM (Model-View-ViewModel) pattern:
 ## Key Technologies
 
 - **SwiftUI**: Modern declarative UI framework
-- **CaptionMateKit**: local Swift package for Core ML acoustic inference, media bounds and playback lookup
+- **CaptionMateKit**: local Swift package for Core ML acoustic inference, standalone Cohere Nano transcription, media bounds and playback lookup
 - **WhisperKit**: OpenAI Whisper model discovery, tokenization, decoding and alignment
 - **Combine**: Reactive programming framework
 - **SwiftFormat**: Automated code formatting
@@ -201,7 +201,13 @@ ASR or diarization accuracy test; use real cached models for runtime smoke check
 - Decode and compute tuning belong in collapsed advanced sections. Worker
   counts are bounded to 1–8 and token limits to 1–the SDK context limit; small
   token limits can truncate output. Hiding timestamps changes presentation,
-  not inference. Translation targets English.
+  not inference. Whisper speech translation targets English. The separate
+  bilingual editor uses Apple Translation or a time-matched SRT/VTT; keep
+  explicit line breaks, reject stale results and undo the entire edit together.
+- Nano is opt-in on Apple Silicon. Keep the [Cohere checkpoint](https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano)
+  and [unofficial Symphonics conversion](https://huggingface.co/symphonics/cohere-transcribe-2.0-nano-CoreML)
+  separate from recommended Whisper models. When updating the pinned revision,
+  check asset digests, on-device accuracy, word bounds and cancellation before shipping.
 - Validate a compatible MelSpectrogram → AudioEncoder → TextDecoder chain on load.
   Use existing model precision and device settings. Compare with stock WhisperKit
   on identical weights, audio, and options before changing the acoustic path.

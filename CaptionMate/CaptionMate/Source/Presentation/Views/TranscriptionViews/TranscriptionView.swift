@@ -163,10 +163,9 @@ struct TranscriptionView: View {
                 TranscriptionPlaybackBar(viewModel: viewModel, currentIndex: playhead, follow: $follow)
             }
 
-            if let whisperKit = viewModel.whisperKit,
-               viewModel.isTranscriptionProgressVisible {
+            if let progress = viewModel.transcriptionProgress, viewModel.isTranscriptionProgressVisible {
                 HStack {
-                    ProgressView(whisperKit.progress)
+                    ProgressView(progress)
                         .progressViewStyle(.linear)
                         .labelsHidden()
                         .padding(.leading)
