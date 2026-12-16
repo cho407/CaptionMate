@@ -16,40 +16,61 @@
 
 import CaptionMateKit
 import Foundation
-import WhisperKit
 
-/// Only this adapter depends on the editor's result types. The engine uses Core ML directly.
-enum NanoTranscriptionService {
-    static func transcribe(
-        path: String, engine: NanoEngine, language: String?, start: Float, progress: Progress,
-        preview: @MainActor @Sendable (String) -> Void
-    ) async throws -> TranscriptionResult {
-        var segments: [TranscriptionSegment] = []
-        var timings = TranscriptionTimings()
+final class NanoTranscriptionService: TranscriptionEngine {
+    private var engine: NanoEngine?
+    private init(engine: NanoEngine) { self.engine = engine }
+    func unload() async { engine = nil }
+
+    let isMultilingual = true
+    let supportsTranslation = false
+    var tokenLimit: Int? { nil }
+
+    static func load(from directory: URL) async throws -> Self {
+        do {
+            let engine = try await CancellableAudioWork.run {
+                try NanoModelStore.verify(at: directory)
+                return try NanoEngine(directory: directory)
+            }
+            try Task.checkCancellation()
+            return Self(engine: engine)
+        } catch {
+            try Task.checkCancellation()
+            throw EngineLoadFailure(String(localized: "Could not load Nano. Delete it in Manage Models and download it again."))
+        }
+    }
+
+    func transcribe(_ request: RecognitionRequest, progress: Progress,
+                    preview: @escaping PreviewHandler) async throws -> Transcript {
+        guard let engine else { throw EngineLoadFailure("Transcription model is not loaded.") }
+        let language = request.language.flatMap { NanoModelStore.languages.contains($0) ? $0 : nil }
+        progress.totalUnitCount = max(1, Int64(request.duration * 16_000))
+        var segments: [CaptionSegment] = []
+        var timings = TranscriptTimings()
         timings.pipelineStart = CFAbsoluteTimeGetCurrent()
-        let count = try await AudioWindowReader.forEach(path: path, start: start) { samples, offset in
+        let count = try await AudioWindowReader.forEach(path: request.path, start: request.start) { samples, offset in
             let cues = try await engine.transcribe(samples: samples, language: language)
             try Task.checkCancellation()
             let base = Float(offset) / 16_000
             for cue in cues {
                 let words = cue.words.map {
-                    WordTiming(word: $0.text, tokens: [], start: base + $0.start,
+                    CaptionWord(word: $0.text, tokens: [], start: base + $0.start,
                                end: base + $0.end, probability: $0.probability)
                 }
-                segments.append(TranscriptionSegment(
+                segments.append(CaptionSegment(
                     id: segments.count, seek: offset, start: base + cue.start, end: base + cue.end,
                     text: cue.text, words: words.isEmpty ? nil : words
                 ))
             }
             timings.totalEncodingRuns += 1
-            if !cues.isEmpty { await preview(cues.map(\.text).joined(separator: " ")) }
+            if !cues.isEmpty { preview(.init(text: cues.map(\.text).joined(separator: " "), window: 0, fallbacks: 0)) }
             progress.completedUnitCount = min(progress.totalUnitCount - 1, Int64(offset + samples.count))
         }
         try Task.checkCancellation()
         progress.completedUnitCount = progress.totalUnitCount
         timings.fullPipeline = CFAbsoluteTimeGetCurrent() - timings.pipelineStart
         timings.inputAudioSeconds = Double(count) / 16_000
-        return TranscriptionResult(text: segments.map(\.text).joined(separator: " "), segments: segments,
+        return Transcript(text: segments.map(\.text).joined(separator: " "), segments: segments,
                                    language: language ?? "und", timings: timings)
     }
 }

@@ -18,6 +18,7 @@
 import AVFoundation
 import Foundation
 import Testing
+import CaptionMateKit
 import WhisperKit
 
 /// Use the normal file, cancellation, diarization and project paths without loading a model.
@@ -32,19 +33,97 @@ private final class SyntheticBatchModel: ContentViewModel {
     var attempts: [Int] = []
     var decode: (Int) throws -> String? = { "Cue \($0)" }
 
-    override func recognizeFile(path: String) async throws -> TranscriptionResult? {
+    override func recognizeFile(path: String) async throws -> Transcript? {
         let index = try #require(currentBatchIndex)
         attempts.append(index)
         guard let text = try decode(index) else { return nil }
-        let word = WordTiming(word: text, tokens: [index], start: 0, end: 0.1, probability: 1)
-        let segments = text.isEmpty ? [] : [TranscriptionSegment(start: 0, end: 0.1, text: text, words: [word])]
-        return TranscriptionResult(text: text, segments: segments, language: "en", timings: TranscriptionTimings())
+        let word = CaptionWord(word: text, tokens: [index], start: 0, end: 0.1, probability: 1)
+        let segments = text.isEmpty ? [] : [CaptionSegment(start: 0, end: 0.1, text: text, words: [word])]
+        return Transcript(text: text, segments: segments, language: "en", timings: TranscriptTimings())
     }
+}
+
+/// A second input implementation: use the same document pipeline with authored subtitle timings.
+private final class SubtitleFileSession: TranscriptionEngine {
+    let isMultilingual = true
+    let supportsTranslation = false
+    var tokenLimit: Int? { nil }
+    private var isClosed = false
+
+    func transcribe(_ request: RecognitionRequest, progress: Progress,
+                    preview: @escaping PreviewHandler) async throws -> Transcript {
+        let url = URL(fileURLWithPath: request.path)
+        guard !isClosed else { throw CocoaError(.fileReadUnknown) }
+        let cues = try SubtitleImport.read(url)
+        progress.totalUnitCount = Int64(cues.count)
+        progress.completedUnitCount = progress.totalUnitCount
+        return Transcript(text: cues.map(\.text).joined(separator: " "), segments: cues, language: request.language ?? "und")
+    }
+
+    func unload() async { isClosed = true }
 }
 
 @MainActor
 @Suite(.serialized)
 struct BatchTests {
+    @Test("Legacy decoder exports and native snapshots round-trip token scores and word times", arguments: [nil, Float(1.25)])
+    func decoderCompatibility(seek: Float?) throws {
+        let cue = TranscriptionSegment(
+            id: 9, seek: 16_000, start: 1, end: 3, text: "안녕", tokens: [4, 5], tokenLogProbs: [[4: -0.1], [5: -0.2]],
+            temperature: 0.4, avgLogprob: -0.15, compressionRatio: 1.7, noSpeechProb: 0.03,
+            words: [.init(word: "안녕", tokens: [4, 5], start: 1.2, end: 2.8, probability: 0.8)]
+        )
+        let sdk = TranscriptionResult(text: cue.text, segments: [cue], language: "ko",
+                                      timings: .init(decodingTimestampAlignment: 0.5, totalDecodingFallbacks: 3), seekTime: seek)
+        let copy = WhisperEngine.snapshot(sdk)
+        let old = try JSONEncoder().encode(sdk)
+        let new = try JSONEncoder().encode(copy)
+        let restored = try JSONDecoder().decode(Transcript.self, from: old)
+        let legacy = try JSONDecoder().decode(TranscriptionResult.self, from: new)
+        #expect(legacy.segments == [cue])
+        #expect(legacy.timings.decodingWordTimestamps == 0.5)
+        #expect(legacy.timings.totalDecodingFallbacks == 3)
+        #expect(legacy.seekTime == seek)
+        #expect(restored.documentID != copy.documentID)
+        #expect(restored.segments == copy.segments)
+        sdk.segments = []
+        #expect(copy.segments.first?.words?.first?.tokens == [4, 5])
+        let previous = try #require(JSONSerialization.jsonObject(with: old) as? NSDictionary)
+        let current = try #require(JSONSerialization.jsonObject(with: new) as? NSDictionary)
+        #expect(previous == current)
+    }
+
+    @Test("A file-backed replacement can be unloaded before editing and cannot apply a prior translation")
+    func switchEngineAndEdit() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let source = root.appendingPathComponent("captions.srt")
+        try "1\n00:00:01,200 --> 00:00:02,800\n안녕\n".write(to: source, atomically: true, encoding: .utf8)
+        let model = ContentViewModel(projectStore: .init(rootURL: root), speakerModelRootURL: nil) { _, _ in
+            SubtitleFileSession()
+        }
+        let task = model.selectedTask
+        defer { model.prepareForClose(); model.selectedTask = task }
+        model.modelManagementState.localModels = ["subtitle-import"]
+        model.modelManagementState.localModelPath = root.path
+        model.loadModel("subtitle-import")
+        await model.waitForModelLoadForTesting()
+        try await model.transcribeCurrentFile(path: source.path)
+        let first = try #require(model.transcriptionResult)
+        var pending = BilingualDraft(document: first, original: first.segments)
+        try pending.add("Hello", at: 0)
+        try await model.transcribeCurrentFile(path: source.path)
+        await model.releaseModel()
+        #expect(model.engine == nil)
+        #expect(!model.applyTranslation(pending))
+        model.updateTranscriptionSegmentText(at: 0, text: "안녕하세요")
+        model.applySubtitleEdits()
+        #expect(model.transcriptionResult?.text == "안녕하세요")
+        #expect(model.transcriptionResult?.segments.first?.start == 1.2)
+        #expect(first.segments.first?.text == "안녕")
+    }
+
     @Test("Multiple captions in one recognition window cannot reuse the next window's IDs")
     func distinctIDsAfterMerge() {
         func window(at offset: Float) -> TranscriptionResult {
@@ -120,7 +199,7 @@ struct BatchTests {
     }
 
     private func withQueue(
-        analyze: ContentViewModel.SpeakerAnalyzer? = nil,
+        analyze: SpeakerAnalyzer? = nil,
         _ body: (SyntheticBatchModel, CaptionMateProjectStore, [URL]) async throws -> Void
     ) async throws {
         let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)

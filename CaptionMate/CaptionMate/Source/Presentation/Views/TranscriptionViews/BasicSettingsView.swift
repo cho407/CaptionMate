@@ -22,7 +22,6 @@
 //
 
 import SwiftUI
-import WhisperKit
 
 enum TranscriptionLanguageSelection {
     static func resolvedValue(
@@ -30,8 +29,8 @@ enum TranscriptionLanguageSelection {
         availableLanguages: [String]
     ) -> String? {
         if availableLanguages.contains(selectedLanguage) { return selectedLanguage }
-        guard let code = Constants.languages[selectedLanguage] else { return nil }
-        return availableLanguages.first { Constants.languages[$0] == code }
+        guard let code = SpeechModels.languages[selectedLanguage] else { return nil }
+        return availableLanguages.first { SpeechModels.languages[$0] == code }
     }
 }
 
@@ -71,7 +70,7 @@ struct BasicSettingsView: View {
     }
 
     private var supportsLanguageSelection: Bool {
-        modelState.modelState == .loaded && (viewModel.isNanoLoaded || viewModel.whisperKit?.modelVariant.isMultilingual == true)
+        modelState.modelState == .loaded && viewModel.engine?.isMultilingual == true
     }
 
     var body: some View {
@@ -92,7 +91,7 @@ struct BasicSettingsView: View {
                 .pickerStyle(.segmented)
             }
 
-            if modelState.modelState == .loaded, viewModel.whisperKit?.modelVariant.isMultilingual == false {
+            if modelState.modelState == .loaded, viewModel.engine?.isMultilingual == false {
                 LabeledContent("Source Language") {
                     Text(verbatim: viewModel.transcriptionLanguageTitle(for: "english"))
                 }

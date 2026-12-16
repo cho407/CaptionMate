@@ -15,6 +15,7 @@
 //
 
 import CaptionMateKit
+import CoreML
 import Foundation
 import WhisperKit
 
@@ -80,7 +81,7 @@ enum WhisperTranscriptionService {
             try await decodeBatch()
         } else {
             let samples = try await CancellableAudioWork.run {
-                try autoreleasepool { try AudioProcessor.loadAudioAsFloatArray(fromPath: path) }
+                try AudioWindowReader.samples(at: path)
             }
             sampleCount = samples.count
             progress?.totalUnitCount = Int64(max(1, sampleCount - source.startSample))
@@ -156,5 +157,159 @@ enum WhisperTranscriptionService {
         result.segments = result.segments.map {
             TranscriptionUtilities.updateSegmentTimings(segment: $0, seekOffsetIndex: offset)
         }
+    }
+}
+
+/// The SDK owns mutable decoding state. Never expose its objects to the editor or disk writers.
+struct WhisperEngine: TranscriptionEngine {
+    private let kit: WhisperKit
+    let supportsTranslation: Bool
+    static let recommended: (default: String, disabled: [String]) = {
+        let models = WhisperKit.recommendedModels()
+        return (models.default, models.disabled)
+    }()
+    static let languages = Constants.languages
+    static let defaultTokenLimit = Constants.maxTokenContext
+    static let formatNames = ModelUtilities.formatModelFiles
+
+    static func remoteModels() async -> (supported: [String], disabled: [String]) {
+        let models = await WhisperKit.recommendedRemoteModels()
+        return (models.supported, models.disabled)
+    }
+
+    static func download(_ model: String, from repo: String,
+                         progress: @escaping @Sendable (Progress) -> Void) async throws -> URL {
+        try await WhisperKit.download(variant: model, from: repo, progressCallback: progress)
+    }
+
+    var isMultilingual: Bool { kit.modelVariant.isMultilingual }
+    var tokenLimit: Int? { min(kit.textDecoder.kvCacheMaxSequenceLength ?? Self.defaultTokenLimit, Self.defaultTokenLimit) }
+
+    @MainActor
+    static func load(_ request: ModelLoadRequest, state: @MainActor (ModelLoadState) -> Void) async throws -> Self {
+        let compute = ModelComputeOptions(audioEncoderCompute: request.encoder, textDecoderCompute: request.decoder)
+        let kit: WhisperKit
+        do {
+            kit = try await WhisperKit(WhisperTranscriptionService.configuration(compute: compute))
+        } catch {
+            try Task.checkCancellation()
+            throw EngineLoadFailure("Model initialization failed: \(error.localizedDescription)")
+        }
+        do {
+            try Task.checkCancellation()
+            kit.modelFolder = request.directory
+            state(.prewarming)
+            do {
+                try await kit.prewarmModels()
+            } catch {
+                throw EngineLoadFailure.prewarm(error)
+            }
+            try Task.checkCancellation()
+            state(.loading)
+            do {
+                try await WhisperTranscriptionService.load(kit)
+            } catch {
+                try Task.checkCancellation()
+                let reason = error.localizedDescription
+                guard reason.contains("MPSGraph") || reason.contains("No space left on device") else {
+                    throw EngineLoadFailure("Model load failed: \(reason)")
+                }
+                request.clearCache()
+                try await Task.sleep(for: .milliseconds(500))
+                do {
+                    try await WhisperTranscriptionService.load(kit)
+                } catch {
+                    throw EngineLoadFailure("Model load failed (after retry): \(error.localizedDescription)")
+                }
+            }
+            try Task.checkCancellation()
+            return Self(kit: kit, supportsTranslation: kit.modelVariant.isMultilingual &&
+                        ModelCatalogService.supportsTranslation(request.model))
+        } catch {
+            await kit.unloadModels()
+            try Task.checkCancellation()
+            throw error
+        }
+    }
+
+    func unload() async { await kit.unloadModels() }
+
+    static func callback(_ preview: @escaping PreviewHandler) -> TranscriptionCallback {
+        { event in
+            preview(.init(text: event.text, window: event.windowId, fallbacks: Int(event.timings.totalDecodingFallbacks)))
+            // A provisional result must never veto the decoder's fallback or truncate a window.
+            return nil
+        }
+    }
+
+    func transcribe(_ request: RecognitionRequest, progress: Progress,
+                    preview: @escaping PreviewHandler) async throws -> Transcript {
+        kit.audioProcessor = AudioProcessor()
+        let options = DecodingOptions(
+            verbose: false, task: request.translate ? .translate : .transcribe,
+            language: request.language, temperature: request.temperature,
+            temperatureFallbackCount: request.fallbackCount,
+            sampleLength: min(max(request.sampleLength, 1), Self.defaultTokenLimit),
+            usePrefillPrompt: request.promptPrefill, detectLanguage: request.language == nil,
+            skipSpecialTokens: !request.includeSpecialTokens, withoutTimestamps: false,
+            wordTimestamps: request.alignWords, clipTimestamps: [request.start],
+            concurrentWorkerCount: min(max(request.workers, 1), 8),
+            chunkingStrategy: request.chunking == .vad ? .vad : ChunkingStrategy.none
+        )
+        let result = try await WhisperTranscriptionService.transcribeFile(
+            path: request.path, using: kit, options: options, progress: progress, callback: Self.callback(preview)
+        )
+        try Task.checkCancellation()
+        return Self.snapshot(result)
+    }
+
+    static func snapshot(_ result: TranscriptionResult) -> Transcript {
+        let segments = result.segments.map { cue in
+            CaptionSegment(
+                id: cue.id, seek: cue.seek, start: cue.start, end: cue.end, text: cue.text,
+                tokens: cue.tokens, tokenLogProbs: cue.tokenLogProbs, temperature: cue.temperature,
+                avgLogprob: cue.avgLogprob, compressionRatio: cue.compressionRatio, noSpeechProb: cue.noSpeechProb,
+                words: cue.words?.map {
+                    CaptionWord(word: $0.word, tokens: $0.tokens, start: $0.start, end: $0.end, probability: $0.probability)
+                }
+            )
+        }
+        let source = result.timings
+        var timings = TranscriptTimings()
+        timings.pipelineStart = source.pipelineStart
+        timings.firstTokenTime = source.firstTokenTime
+        timings.inputAudioSeconds = source.inputAudioSeconds
+        timings.modelLoading = source.modelLoading
+        timings.prewarmLoadTime = source.prewarmLoadTime
+        timings.encoderLoadTime = source.encoderLoadTime
+        timings.decoderLoadTime = source.decoderLoadTime
+        timings.encoderSpecializationTime = source.encoderSpecializationTime
+        timings.decoderSpecializationTime = source.decoderSpecializationTime
+        timings.tokenizerLoadTime = source.tokenizerLoadTime
+        timings.audioLoading = source.audioLoading
+        timings.audioProcessing = source.audioProcessing
+        timings.logmels = source.logmels
+        timings.encoding = source.encoding
+        timings.decodingInit = source.decodingInit
+        timings.decodingLoop = source.decodingLoop
+        timings.decodingPredictions = source.decodingPredictions
+        timings.decodingFiltering = source.decodingFiltering
+        timings.decodingSampling = source.decodingSampling
+        timings.decodingFallback = source.decodingFallback
+        timings.decodingWindowing = source.decodingWindowing
+        timings.decodingKvCaching = source.decodingKvCaching
+        timings.decodingWordTimestamps = source.decodingWordTimestamps
+        timings.decodingNonPrediction = source.decodingNonPrediction
+        timings.totalAudioProcessingRuns = source.totalAudioProcessingRuns
+        timings.totalLogmelRuns = source.totalLogmelRuns
+        timings.totalEncodingRuns = source.totalEncodingRuns
+        timings.totalDecodingLoops = source.totalDecodingLoops
+        timings.totalKVUpdateRuns = source.totalKVUpdateRuns
+        timings.totalTimestampAlignmentRuns = source.totalTimestampAlignmentRuns
+        timings.totalDecodingFallbacks = source.totalDecodingFallbacks
+        timings.totalDecodingWindows = source.totalDecodingWindows
+        timings.fullPipeline = source.fullPipeline
+        return Transcript(text: result.text, segments: segments, language: result.language,
+                          timings: timings, seekTime: result.seekTime)
     }
 }

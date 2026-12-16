@@ -6,6 +6,10 @@ import WhisperKit
 /// Read contiguous, unpadded mono windows. The consumer provides back-pressure:
 /// no more audio is read while it is decoding a window or a full worker batch.
 enum AudioWindowReader {
+    static func samples(at path: String) throws -> [Float] {
+        try autoreleasepool { try AudioProcessor.loadAudioAsFloatArray(fromPath: path) }
+    }
+
     /// `start` is in seconds. Offsets and the returned file length (including
     /// the skipped prefix) are measured in decoded 16 kHz samples.
     static func forEach(

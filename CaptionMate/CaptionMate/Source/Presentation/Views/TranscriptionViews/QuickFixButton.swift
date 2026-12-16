@@ -15,7 +15,7 @@
 //
 
 import SwiftUI
-import WhisperKit
+import CaptionMateKit
 
 struct QuickFixButton: View {
     @ObservedObject var viewModel: ContentViewModel
@@ -130,7 +130,7 @@ struct QuickFixButton: View {
 
     private func changeRow(
         _ change: SubtitleQuickFixPlan.Change,
-        original: TranscriptionSegment
+        original: CaptionSegment
     ) -> some View {
         VStack(alignment: .leading, spacing: 8) {
             HStack(alignment: .firstTextBaseline, spacing: 8) {
@@ -167,7 +167,7 @@ struct QuickFixButton: View {
         .accessibilityIdentifier("subtitleReview.quickFixSegment.\(change.originalIndex)")
     }
 
-    private func cue(_ segment: TranscriptionSegment) -> some View {
+    private func cue(_ segment: CaptionSegment) -> some View {
         VStack(alignment: .leading, spacing: 4) {
             Text(verbatim: TimeInterval(segment.start).formatTimeRange(to: TimeInterval(segment.end)))
                 .font(.caption.monospacedDigit())

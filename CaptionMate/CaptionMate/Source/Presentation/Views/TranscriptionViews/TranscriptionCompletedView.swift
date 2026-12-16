@@ -15,7 +15,7 @@
 //
 
 import SwiftUI
-import WhisperKit
+import CaptionMateKit
 
 struct TranscriptionReadBlock: Identifiable, Equatable {
     let id: Int
@@ -26,7 +26,7 @@ struct TranscriptionReadBlock: Identifiable, Equatable {
     var lastIndex: Int
 
     static func grouped(
-        segments: [TranscriptionSegment],
+        segments: [CaptionSegment],
         speakerAssignments: [SpeakerSegmentAssignment?]
     ) -> [Self] {
         var blocks: [Self] = []

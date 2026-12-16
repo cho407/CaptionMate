@@ -15,7 +15,7 @@
 //
 
 import Foundation
-import WhisperKit
+import CaptionMateKit
 
 /// A sparse, ordered edit script. All indices refer to the original transcript, never to
 /// the partially edited list. Preview and apply share the same replacement values.
@@ -44,8 +44,8 @@ struct SubtitleQuickFixPlan {
     }
 
     struct Source: Equatable {
-        let documentID: ObjectIdentifier?
-        let segments: [TranscriptionSegment]
+        let documentID: UUID?
+        let segments: [CaptionSegment]
         let assignments: [SpeakerSegmentAssignment?]
         // nil is the explicit whole-document scope, not the review's “All” issues filter.
         let filter: SubtitleIssueFilter?
@@ -55,7 +55,7 @@ struct SubtitleQuickFixPlan {
     struct Change: Identifiable, Equatable {
         let originalIndex: Int
         let kinds: [Kind]
-        let replacements: [TranscriptionSegment]
+        let replacements: [CaptionSegment]
         let lostWordTimings: Int
 
         var id: Int { originalIndex }
@@ -143,7 +143,7 @@ struct SubtitleQuickFixPlan {
         }
     }
 
-    private mutating func record(_ index: Int, kinds: [Kind], replacements: [TranscriptionSegment]) {
+    private mutating func record(_ index: Int, kinds: [Kind], replacements: [CaptionSegment]) {
         let before = source.segments[index].words?.count ?? 0
         let after = replacements.reduce(0) { $0 + ($1.words?.count ?? 0) }
         let lost = before - after
@@ -154,7 +154,7 @@ struct SubtitleQuickFixPlan {
         lostWordTimings += lost
     }
 
-    private static func needsSplit(_ cue: TranscriptionSegment, trimmed: String) -> Bool {
+    private static func needsSplit(_ cue: CaptionSegment, trimmed: String) -> Bool {
         let duration = cue.end - cue.start
         guard duration >= 2 * SubtitleQualityChecker.minDuration else { return false }
         if duration > SubtitleQualityChecker.maxDuration ||
@@ -175,9 +175,9 @@ struct SubtitleQuickFixPlan {
         return result
     }
 
-    func materialize() -> (segments: [TranscriptionSegment], assignments: [SpeakerSegmentAssignment?]) {
+    func materialize() -> (segments: [CaptionSegment], assignments: [SpeakerSegmentAssignment?]) {
         let count = source.segments.count + counts[.split, default: 0] - counts[.removeEmpty, default: 0]
-        var segments: [TranscriptionSegment] = []
+        var segments: [CaptionSegment] = []
         var assignments: [SpeakerSegmentAssignment?] = []
         segments.reserveCapacity(count)
         assignments.reserveCapacity(count)
@@ -200,14 +200,14 @@ struct SubtitleQuickFixPlan {
     }
 }
 
-extension TranscriptionSegment {
+extension CaptionSegment {
     mutating func discardClippedWordTimings() {
         if words?.contains(where: { $0.start < start || $0.end > end }) == true {
             words = nil
         }
     }
 
-    func splitForSubtitleEditing(automatic: Bool) -> [TranscriptionSegment]? {
+    func splitForSubtitleEditing(automatic: Bool) -> [CaptionSegment]? {
         let midpoint = start + (end - start) / 2
         guard midpoint > start, midpoint < end else { return nil }
         if let parts = SpeakerAssignmentMapper.splitAtWordBoundary(self, near: midpoint) {
@@ -228,8 +228,8 @@ extension TranscriptionSegment {
         let second = String(trimmed[boundary...]).trimmingCharacters(in: .whitespacesAndNewlines)
         guard !first.isEmpty, !second.isEmpty else { return nil }
         return [
-            TranscriptionSegment(start: start, end: midpoint, text: first),
-            TranscriptionSegment(start: midpoint, end: end, text: second),
+            CaptionSegment(start: start, end: midpoint, text: first),
+            CaptionSegment(start: midpoint, end: end, text: second),
         ]
     }
 }

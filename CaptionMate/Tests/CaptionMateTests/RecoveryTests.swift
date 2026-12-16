@@ -15,9 +15,9 @@
 //
 
 @testable import CaptionMate
+import CaptionMateKit
 import Foundation
 import Testing
-import WhisperKit
 
 @MainActor
 struct RecoveryTests {
@@ -28,7 +28,7 @@ struct RecoveryTests {
         let sidecar = CaptionMateSidecar(
             version: version, audioFileName: "Interview", language: "en",
             segments: [.init(start: 0, end: 1, text: text, speakerID: 8, words: [
-                WordTiming(word: text, tokens: [11, 12], start: 0.2, end: 0.8, probability: 0.9),
+                CaptionWord(word: text, tokens: [11, 12], start: 0.2, end: 0.8, probability: 0.9),
             ])],
             speakerNames: ["8": "Guest"],
             exportSettings: .init(selectedExportPreset: "general", frameRate: frameRate,

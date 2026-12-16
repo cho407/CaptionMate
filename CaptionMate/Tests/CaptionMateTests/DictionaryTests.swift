@@ -15,9 +15,9 @@
 //
 
 @testable import CaptionMate
+import CaptionMateKit
 import Foundation
 import Testing
-import WhisperKit
 
 struct DictionaryTests {
     @Test("Editing terms leaves legacy literal JSON, whitespace, case and replacement characters intact")
@@ -90,8 +90,8 @@ struct DictionaryTests {
         let dictionary = CaptionDictionary(["sdk": "SDK"], terms: ["Open AI": "OpenAI"])
         let original = ["OPEN  AI", "OpenAI", "openai sdk"].enumerated().map { index, text in
             let start = Float(index)
-            let word = WordTiming(word: text, tokens: [1], start: start, end: start + 1, probability: 1)
-            return TranscriptionSegment(id: index, start: start, end: start + 1, text: text, words: [word])
+            let word = CaptionWord(word: text, tokens: [1], start: start, end: start + 1, probability: 1)
+            return CaptionSegment(id: index, start: start, end: start + 1, text: text, words: [word])
         }
         let model = ContentViewModel()
         let undo = UndoManager()

@@ -24,7 +24,6 @@
 import AppKit
 import SwiftUI
 import CaptionMateKit
-import WhisperKit
 
 struct TranscriptionView: View {
     @ObservedObject var viewModel: ContentViewModel
@@ -37,7 +36,7 @@ struct TranscriptionView: View {
     @State private var saveAfterReview = false
     @FocusState private var searchFocused: Bool
 
-    private var segments: [TranscriptionSegment] { viewModel.transcriptionState.confirmedSegments }
+    private var segments: [CaptionSegment] { viewModel.transcriptionState.confirmedSegments }
 
     private var exportPresented: Binding<Bool> {
         Binding(

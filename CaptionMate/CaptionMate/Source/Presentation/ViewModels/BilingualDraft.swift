@@ -15,16 +15,16 @@
 //
 
 import Foundation
+import CaptionMateKit
 import Translation
-import WhisperKit
 
 /// A translation belongs to one snapshot. A failed or partial translation never changes the editor.
 struct BilingualDraft {
-    let document: TranscriptionResult
-    let original: [TranscriptionSegment]
+    let document: Transcript
+    let original: [CaptionSegment]
     private(set) var lines: [Int: String] = [:]
 
-    init(document: TranscriptionResult, original: [TranscriptionSegment]) {
+    init(document: Transcript, original: [CaptionSegment]) {
         self.document = document
         self.original = original
     }
@@ -42,7 +42,7 @@ struct BilingualDraft {
         lines[index] = text
     }
 
-    func paired(with cues: [TranscriptionSegment]) throws -> Self {
+    func paired(with cues: [CaptionSegment]) throws -> Self {
         guard cues.count == original.count else { throw CocoaError(.fileReadCorruptFile) }
         var copy = self
         for (index, cue) in cues.enumerated() {
@@ -79,7 +79,7 @@ struct BilingualDraft {
         return result
     }
 
-    func merged() -> [TranscriptionSegment]? {
+    func merged() -> [CaptionSegment]? {
         guard isComplete else { return nil }
         var segments = original
         for (index, line) in lines {

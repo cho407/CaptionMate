@@ -61,8 +61,8 @@ CaptionMate follows the MVVM (Model-View-ViewModel) pattern:
 ## Key Technologies
 
 - **SwiftUI**: Modern declarative UI framework
-- **CaptionMateKit**: local Swift package for Core ML acoustic inference, standalone Cohere Nano transcription, media bounds and playback lookup
-- **WhisperKit**: OpenAI Whisper model discovery, tokenization, decoding and alignment
+- **CaptionMateKit**: SDK-independent transcripts, Core ML acoustic inference, standalone Cohere Nano transcription, media bounds and playback lookup
+- **WhisperKit**: OpenAI Whisper model discovery, tokenization, decoding, alignment and the shared audio reader's resampling and VAD
 - **Combine**: Reactive programming framework
 - **SwiftFormat**: Automated code formatting
 
@@ -147,6 +147,15 @@ without an unrelated view-model publication. This controlled fixture is not an
 ASR or diarization accuracy test; use real cached models for runtime smoke checks.
 
 ## Editing and Export Contracts
+
+- Recognition adapters return `Transcript` values. Keep SDK objects out of the
+  editor, project store and all six export formats. When swapping engines, check
+  that unloading leaves edits intact and that an in-flight translation cannot
+  attach to a different document with identical text. Document identity is
+  local to one open session, not part of exported JSON.
+- JSON exchanges must work in both directions with the existing decoder,
+  including absent seek offsets, word probabilities and token scores.
+  Run `BatchTests` for the engine swap and JSON compatibility cases.
 
 - Recovery sidecars use schema version 2 and preserve optional word timings and
   an optional acoustic speaker-analysis record (timeline and requested count).

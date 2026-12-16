@@ -22,6 +22,9 @@
 //
 
 @testable import CaptionMate
+import CaptionMateKit
+import struct WhisperKit.TranscriptionProgress
+import struct WhisperKit.TranscriptionTimings
 import AVFoundation
 import Combine
 import CryptoKit
@@ -29,7 +32,6 @@ import Foundation
 import SwiftUI
 import Testing
 import UniformTypeIdentifiers
-import WhisperKit
 import XCTest
 
 // MARK: - ContentViewModel Tests
@@ -167,11 +169,11 @@ struct ContentViewModelTests {
             viewModel.selectedExportPreset = preferences.3
             viewModel.frameRate = preferences.4
         }
-        let words: [WordTiming] = [
+        let words: [CaptionWord] = [
             .init(word: "안녕", tokens: [10], start: 0.1, end: 0.9, probability: 0.8),
             .init(word: " 반가워", tokens: [20, 21], start: 1.1, end: 1.9, probability: 0.7),
         ]
-        let original = TranscriptionSegment(start: 0, end: 2, text: "안녕 반가워", words: words)
+        let original = CaptionSegment(start: 0, end: 2, text: "안녕 반가워", words: words)
         let analysis = SpeakerAnalysisRecord(timeline: [
             .init(speakerID: 2, start: 0, end: 1),
             .init(speakerID: 7, start: 1, end: 2),
@@ -226,7 +228,7 @@ struct ContentViewModelTests {
         let viewModel = ContentViewModel()
         let include = viewModel.includeSpeakerLabelsInExport
         defer { viewModel.includeSpeakerLabelsInExport = include }
-        let segment = TranscriptionSegment(start: 10, end: 12, text: "A question and reply")
+        let segment = CaptionSegment(start: 10, end: 12, text: "A question and reply")
         viewModel.transcriptionState.confirmedSegments = [segment]
         viewModel.transcriptionState.speakerAssignments = [.init(speakerID: 0)]
         viewModel.transcriptionState.speakerAnalysis = .init(timeline: [
@@ -320,10 +322,10 @@ struct ContentViewModelTests {
             viewModel.speakerDiarizationSpeakerCount = count
         }
         let words = [
-            WordTiming(word: "안녕하세요", tokens: [12, 34], start: 0.25, end: 1.2, probability: 0.9),
-            WordTiming(word: " 반갑습니다", tokens: [56], start: 1.4, end: 2.7, probability: 0.8),
+            CaptionWord(word: "안녕하세요", tokens: [12, 34], start: 0.25, end: 1.2, probability: 0.9),
+            CaptionWord(word: " 반갑습니다", tokens: [56], start: 1.4, end: 2.7, probability: 0.8),
         ]
-        let result = TranscriptionResult(
+        let result = Transcript(
             text: "안녕하세요 반갑습니다",
             segments: [.init(start: 0, end: 3, text: "안녕하세요 반갑습니다", words: words)],
             language: "ko", timings: .init()
@@ -373,10 +375,10 @@ struct ContentViewModelTests {
             viewModel.enableWordTimestamp = wordOutput
         }
         let words = [
-            WordTiming(word: "Hello", tokens: [10], start: 0.4, end: 1.2, probability: 0.9),
-            WordTiming(word: " there.", tokens: [20], start: 1.4, end: 2.2, probability: 0.8),
+            CaptionWord(word: "Hello", tokens: [10], start: 0.4, end: 1.2, probability: 0.9),
+            CaptionWord(word: " there.", tokens: [20], start: 1.4, end: 2.2, probability: 0.8),
         ]
-        let segments = [TranscriptionSegment(start: 0, end: 3, text: "Hello there.", words: words)]
+        let segments = [CaptionSegment(start: 0, end: 3, text: "Hello there.", words: words)]
         viewModel.transcriptionResult = .init(text: "Hello there.", segments: segments, language: "en", timings: .init())
         viewModel.transcriptionState.confirmedSegments = segments
         viewModel.enableSpeakerDiarization = true
@@ -406,7 +408,7 @@ struct ContentViewModelTests {
         let url = try #require(writtenURL)
         let text = try String(contentsOf: url, encoding: .utf8)
         if format == "json" {
-            let exported = try JSONDecoder().decode(TranscriptionResult.self, from: Data(contentsOf: url))
+            let exported = try JSONDecoder().decode(Transcript.self, from: Data(contentsOf: url))
             #expect(exported.segments[0].text == "Alice: Hello there.")
             #expect(exported.segments[0].words == words)
         } else {
@@ -437,8 +439,8 @@ struct ContentViewModelTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let viewModel = ContentViewModel(projectStore: CaptionMateProjectStore(rootURL: root))
         let segments = [
-            TranscriptionSegment(start: 1, end: 2, text: "First caption."),
-            TranscriptionSegment(start: 1, end: 3, text: "Second caption."),
+            CaptionSegment(start: 1, end: 2, text: "First caption."),
+            CaptionSegment(start: 1, end: 3, text: "Second caption."),
         ]
         viewModel.transcriptionResult = .init(
             text: "First caption. Second caption.", segments: segments, language: "en", timings: .init()
@@ -478,10 +480,10 @@ struct ContentViewModelTests {
     @Test("Deleting a subtitle is undoable with its word timings and speaker attribution") @MainActor
     func testStructuralUndoRestoresAlignmentAndAttribution() {
         let viewModel = ContentViewModel()
-        let words = [WordTiming(word: "Original", tokens: [1], start: 0, end: 2, probability: 1)]
+        let words = [CaptionWord(word: "Original", tokens: [1], start: 0, end: 2, probability: 1)]
         let segments = [
-            TranscriptionSegment(start: 0, end: 2, text: "Original", words: words),
-            TranscriptionSegment(start: 3, end: 5, text: "Keep"),
+            CaptionSegment(start: 0, end: 2, text: "Original", words: words),
+            CaptionSegment(start: 3, end: 5, text: "Keep"),
         ]
         viewModel.transcriptionState.confirmedSegments = segments
         viewModel.transcriptionState.speakerAssignments = [.init(speakerID: 1), .init(speakerID: 0)]
@@ -548,7 +550,7 @@ struct ContentViewModelTests {
         let viewModel = ContentViewModel()
 
         // 기본 상태 확인
-        #expect(viewModel.whisperKit == nil)
+        #expect(viewModel.engine == nil)
         #expect(viewModel.modelManagementState.modelState == .unloaded)
         #expect(viewModel.audioState.isTranscribing == false)
 
@@ -575,7 +577,7 @@ struct ContentViewModelTests {
         }
         viewModel.selectedTask = "transcribe"
         viewModel.setTranscriptionTaskForTesting(makeCancellableTask())
-        let oldCallback = viewModel.decodingCallbackForTesting()
+        let oldCallback = WhisperEngine.callback(viewModel.decodingCallbackForTesting())
         let progress = TranscriptionProgress(
             timings: TranscriptionTimings(totalDecodingFallbacks: 3),
             text: "Obsolete preview", tokens: [], windowId: 7
@@ -605,7 +607,7 @@ struct ContentViewModelTests {
         #expect(viewModel.transcriptionState.currentDecodingLoops == 11)
         #expect(viewModel.selectedTask == "translate")
         if transition == "restart" {
-            let currentCallback = viewModel.decodingCallbackForTesting()
+            let currentCallback = WhisperEngine.callback(viewModel.decodingCallbackForTesting())
             _ = currentCallback(TranscriptionProgress(
                 timings: TranscriptionTimings(totalDecodingFallbacks: 4),
                 text: "New preview", tokens: [], windowId: 7
@@ -623,7 +625,7 @@ struct ContentViewModelTests {
         let viewModel = ContentViewModel()
         defer { viewModel.prepareForClose() }
         viewModel.setTranscriptionTaskForTesting(makeCancellableTask())
-        let callback = viewModel.decodingCallbackForTesting()
+        let callback = WhisperEngine.callback(viewModel.decodingCallbackForTesting())
         let progress = TranscriptionProgress(
             timings: .init(),
             text: "Unfinished window",
@@ -644,7 +646,7 @@ struct ContentViewModelTests {
         }
         viewModel.selectedTask = "transcribe"
         viewModel.setTranscriptionTaskForTesting(makeCancellableTask())
-        let callback = viewModel.decodingCallbackForTesting()
+        let callback = WhisperEngine.callback(viewModel.decodingCallbackForTesting())
         _ = callback(TranscriptionProgress(
             timings: .init(), text: "First sentence.", tokens: [], windowId: 7
         ))
@@ -668,7 +670,7 @@ struct ContentViewModelTests {
     func testUnownedDecoderPreviewIsIgnored(startNewRun: Bool) async {
         let viewModel = ContentViewModel()
         defer { viewModel.prepareForClose() }
-        let callback = viewModel.decodingCallbackForTesting()
+        let callback = WhisperEngine.callback(viewModel.decodingCallbackForTesting())
         if startNewRun { viewModel.setTranscriptionTaskForTesting(makeCancellableTask()) }
         viewModel.transcriptionState.currentText = "Keep preview"
         viewModel.transcriptionState.currentChunks = [4: "Keep preview"]
@@ -1005,12 +1007,12 @@ struct ContentViewModelTests {
     @Test("전사 세그먼트 편집 결과 동기화 테스트") @MainActor
     func testUpdateTranscriptionSegmentTextSyncsEditableResult() throws {
         let viewModel = ContentViewModel()
-        let segment = TranscriptionSegment(start: 0, end: 1, text: "original")
-        let result = TranscriptionResult(
+        let segment = CaptionSegment(start: 0, end: 1, text: "original")
+        let result = Transcript(
             text: "original",
             segments: [segment],
             language: "ko",
-            timings: TranscriptionTimings()
+            timings: TranscriptTimings()
         )
 
         viewModel.transcriptionResult = result
@@ -1025,12 +1027,12 @@ struct ContentViewModelTests {
     @Test("자막 편집 적용 후 읽기 모드로 복귀한다") @MainActor
     func testApplyingSubtitleEditsReturnsToCompletedPresentation() throws {
         let viewModel = ContentViewModel()
-        let segment = TranscriptionSegment(start: 0, end: 1, text: "original")
-        viewModel.transcriptionResult = TranscriptionResult(
+        let segment = CaptionSegment(start: 0, end: 1, text: "original")
+        viewModel.transcriptionResult = Transcript(
             text: segment.text,
             segments: [segment],
             language: "en",
-            timings: TranscriptionTimings()
+            timings: TranscriptTimings()
         )
         viewModel.transcriptionState.confirmedSegments = [segment]
 
@@ -1050,12 +1052,12 @@ struct ContentViewModelTests {
     @Test("전사 세그먼트 split merge delete 테스트") @MainActor
     func testSegmentSplitMergeDeleteActionsSyncResult() throws {
         let viewModel = ContentViewModel()
-        let segment = TranscriptionSegment(start: 0, end: 4, text: "hello world again")
-        let result = TranscriptionResult(
+        let segment = CaptionSegment(start: 0, end: 4, text: "hello world again")
+        let result = Transcript(
             text: segment.text,
             segments: [segment],
             language: "en",
-            timings: TranscriptionTimings()
+            timings: TranscriptTimings()
         )
 
         viewModel.transcriptionResult = result
@@ -1090,14 +1092,14 @@ struct ContentViewModelTests {
     func testSegmentTimingNudgeKeepsBoundariesValid() throws {
         let viewModel = ContentViewModel()
         let segments = [
-            TranscriptionSegment(start: 0, end: 1, text: "one"),
-            TranscriptionSegment(start: 1.2, end: 2.2, text: "two"),
+            CaptionSegment(start: 0, end: 1, text: "one"),
+            CaptionSegment(start: 1.2, end: 2.2, text: "two"),
         ]
-        viewModel.transcriptionResult = TranscriptionResult(
+        viewModel.transcriptionResult = Transcript(
             text: "one two",
             segments: segments,
             language: "en",
-            timings: TranscriptionTimings()
+            timings: TranscriptTimings()
         )
         viewModel.transcriptionState.confirmedSegments = segments
 
@@ -1119,14 +1121,14 @@ struct ContentViewModelTests {
     func testSubtitleSearchReplaceUpdatesSegments() throws {
         let viewModel = ContentViewModel()
         let segments = [
-            TranscriptionSegment(start: 0, end: 1, text: "hello world"),
-            TranscriptionSegment(start: 1, end: 2, text: "hello caption"),
+            CaptionSegment(start: 0, end: 1, text: "hello world"),
+            CaptionSegment(start: 1, end: 2, text: "hello caption"),
         ]
-        viewModel.transcriptionResult = TranscriptionResult(
+        viewModel.transcriptionResult = Transcript(
             text: "hello world hello caption",
             segments: segments,
             language: "en",
-            timings: TranscriptionTimings()
+            timings: TranscriptTimings()
         )
         viewModel.transcriptionState.confirmedSegments = segments
         viewModel.uiState.subtitleSearchText = "hello"
@@ -1251,7 +1253,7 @@ struct ContentViewModelTests {
         let viewModel = ContentViewModel()
         #expect(!viewModel.hasUnsavedProjectChanges)
         viewModel.transcriptionState.confirmedSegments = [
-            TranscriptionSegment(start: 0, end: 1, text: "New meeting"),
+            CaptionSegment(start: 0, end: 1, text: "New meeting"),
         ]
         #expect(viewModel.hasUnsavedProjectChanges)
         #expect(viewModel.shouldConfirmOpeningProject(id: "another-project"))
@@ -1265,7 +1267,7 @@ struct ContentViewModelTests {
         defer { try? FileManager.default.removeItem(at: invalidRoot) }
         let viewModel = ContentViewModel(projectStore: CaptionMateProjectStore(rootURL: invalidRoot))
         viewModel.transcriptionState.confirmedSegments = [
-            TranscriptionSegment(start: 0, end: 1, text: "Keep me"),
+            CaptionSegment(start: 0, end: 1, text: "Keep me"),
         ]
         let audioURL = URL(fileURLWithPath: "/tmp/current-meeting.wav")
         viewModel.audioState.importedAudioURL = audioURL
@@ -1288,7 +1290,7 @@ struct ContentViewModelTests {
         viewModel.enableSpeakerDiarization = true
         viewModel.modelManagementState.speakerDiarizationModelState = .downloaded
         viewModel.transcriptionState.confirmedSegments = [
-            TranscriptionSegment(start: 0, end: 1, text: "A turn"),
+            CaptionSegment(start: 0, end: 1, text: "A turn"),
         ]
         viewModel.setSpeakerAssignment(at: 0, speakerID: 0)
         let startedTask = viewModel.beginSpeakerDiarization(audioSamplesProvider: { [0] })
@@ -1314,8 +1316,8 @@ struct ContentViewModelTests {
         viewModel.enableSpeakerDiarization = true
         viewModel.modelManagementState.speakerDiarizationModelState = .downloaded
         viewModel.transcriptionState.confirmedSegments = [
-            TranscriptionSegment(start: 0, end: 1, text: "Host turn"),
-            TranscriptionSegment(start: 1, end: 2, text: "Guest turn"),
+            CaptionSegment(start: 0, end: 1, text: "Host turn"),
+            CaptionSegment(start: 1, end: 2, text: "Guest turn"),
         ]
         viewModel.setSpeakerAssignment(at: 0, speakerID: 0)
         viewModel.setSpeakerAssignment(at: 1, speakerID: 1)
@@ -1353,7 +1355,7 @@ struct ContentViewModelTests {
         viewModel.enableSpeakerDiarization = true
         viewModel.modelManagementState.speakerDiarizationModelState = .downloaded
         viewModel.transcriptionState.confirmedSegments = [
-            TranscriptionSegment(start: 0, end: 1, text: "Keep my labels"),
+            CaptionSegment(start: 0, end: 1, text: "Keep my labels"),
         ]
         viewModel.setSpeakerAssignment(at: 0, speakerID: 1)
         viewModel.setSpeakerName("Guest", for: 1)
@@ -1417,7 +1419,7 @@ struct ContentViewModelTests {
         defer { viewModel.enableSpeakerDiarization = wasEnabled }
         viewModel.enableSpeakerDiarization = true
         viewModel.modelManagementState.speakerDiarizationModelState = .downloaded
-        viewModel.transcriptionState.confirmedSegments = [TranscriptionSegment(start: 0, end: 1, text: "Keep me")]
+        viewModel.transcriptionState.confirmedSegments = [CaptionSegment(start: 0, end: 1, text: "Keep me")]
         let startedTask = viewModel.beginSpeakerDiarization(audioSamplesProvider: { [0] })
         let task = try #require(startedTask)
         await gate.waitUntilRequested()
@@ -1446,7 +1448,7 @@ struct ContentViewModelTests {
         viewModel.enableSpeakerDiarization = true
         viewModel.modelManagementState.speakerDiarizationModelState = .downloaded
         viewModel.transcriptionState.confirmedSegments = [
-            TranscriptionSegment(start: 0, end: 1, text: "Keep me"),
+            CaptionSegment(start: 0, end: 1, text: "Keep me"),
         ]
         let startedTask = viewModel.beginSpeakerDiarization(audioSamplesProvider: {
             throw CocoaError(.fileReadCorruptFile)
@@ -1474,7 +1476,7 @@ struct ContentViewModelTests {
         await gate.waitUntilRequested()
         viewModel.resetState()
         viewModel.transcriptionState.confirmedSegments = [
-            TranscriptionSegment(start: 0, end: 1, text: "Newer document"),
+            CaptionSegment(start: 0, end: 1, text: "Newer document"),
         ]
         viewModel.audioState.audioFileName = "Newer"
         await gate.resume(returning: .init(
@@ -1498,7 +1500,7 @@ struct ContentViewModelTests {
         })
         defer { viewModel.prepareForClose(); try? FileManager.default.removeItem(at: localURL) }
         viewModel.transcriptionState.confirmedSegments = [
-            TranscriptionSegment(start: 0, end: 1, text: "Before drop"),
+            CaptionSegment(start: 0, end: 1, text: "Before drop"),
         ]
         let operationID = viewModel.beginAudioImportOperation()
         viewModel.updateTranscriptionSegmentText(at: 0, text: "Edited while resolving")
@@ -1558,7 +1560,7 @@ struct ContentViewModelTests {
         }
         viewModel.audioState.sourceAudioURL = missingURL
         viewModel.transcriptionState.confirmedSegments = [
-            TranscriptionSegment(start: 0, end: 1, text: "Saved"),
+            CaptionSegment(start: 0, end: 1, text: "Saved"),
         ]
         let summary = try #require(viewModel.saveCurrentProject(showMessage: false))
         let reopened = ContentViewModel(projectStore: store)
@@ -1579,10 +1581,10 @@ struct ContentViewModelTests {
         let exportURL = root.appendingPathComponent("original.txt")
         let gate = SuspendedTestValue<String>()
         let viewModel = ContentViewModel()
-        let segments = [TranscriptionSegment(start: 0, end: 2, text: "Original meeting")]
+        let segments = [CaptionSegment(start: 0, end: 2, text: "Original meeting")]
         viewModel.transcriptionState.confirmedSegments = segments
-        viewModel.transcriptionResult = TranscriptionResult(
-            text: "Original meeting", segments: segments, language: "en", timings: TranscriptionTimings()
+        viewModel.transcriptionResult = Transcript(
+            text: "Original meeting", segments: segments, language: "en", timings: TranscriptTimings()
         )
         viewModel.audioState.audioFileName = "Original"
         let task = Task {
@@ -1595,7 +1597,7 @@ struct ContentViewModelTests {
         await gate.waitUntilRequested()
         viewModel.resetState()
         viewModel.transcriptionState.confirmedSegments = [
-            TranscriptionSegment(start: 0, end: 2, text: "Another meeting"),
+            CaptionSegment(start: 0, end: 2, text: "Another meeting"),
         ]
         viewModel.audioState.audioFileName = "Another"
         await gate.resume(returning: exportURL.path)
@@ -1616,7 +1618,7 @@ struct ContentViewModelTests {
         viewModel.enableSpeakerDiarization = true
         viewModel.modelManagementState.speakerDiarizationModelState = .downloaded
         viewModel.transcriptionState.confirmedSegments = [
-            TranscriptionSegment(start: 0, end: 1, text: "Original"),
+            CaptionSegment(start: 0, end: 1, text: "Original"),
         ]
         viewModel.setSpeakerAssignment(at: 0, speakerID: 1)
         viewModel.setSpeakerName("Host", for: 1)
@@ -1699,7 +1701,7 @@ struct ContentViewModelTests {
         let store = CaptionMateProjectStore(rootURL: rootURL)
         let viewModel = ContentViewModel(projectStore: store)
         viewModel.transcriptionState.confirmedSegments = [
-            TranscriptionSegment(start: 0, end: 1, text: "Remove me"),
+            CaptionSegment(start: 0, end: 1, text: "Remove me"),
         ]
         let original = try #require(viewModel.saveCurrentProject(showMessage: false))
         viewModel.deleteTranscriptionSegment(at: 0)
@@ -1721,7 +1723,7 @@ struct ContentViewModelTests {
         let store = CaptionMateProjectStore(rootURL: rootURL)
         let viewModel = ContentViewModel(projectStore: store)
         viewModel.transcriptionState.confirmedSegments = [
-            TranscriptionSegment(start: 0, end: 1, text: "Ninth participant"),
+            CaptionSegment(start: 0, end: 1, text: "Ninth participant"),
         ]
         viewModel.setSpeakerAssignment(at: 0, speakerID: 8)
         viewModel.setSpeakerName("Panelist", for: 8)
@@ -1754,14 +1756,14 @@ struct ContentViewModelTests {
         let store = CaptionMateProjectStore(rootURL: rootURL.appendingPathComponent("Projects", isDirectory: true))
         let viewModel = ContentViewModel(projectStore: store)
         let segments = [
-            TranscriptionSegment(start: 0.0, end: 1.25, text: "Hello"),
-            TranscriptionSegment(start: 1.25, end: 2.5, text: "World"),
+            CaptionSegment(start: 0.0, end: 1.25, text: "Hello"),
+            CaptionSegment(start: 1.25, end: 2.5, text: "World"),
         ]
-        viewModel.transcriptionResult = TranscriptionResult(
+        viewModel.transcriptionResult = Transcript(
             text: "Hello World",
             segments: segments,
             language: "en",
-            timings: TranscriptionTimings()
+            timings: TranscriptTimings()
         )
         viewModel.transcriptionState.confirmedSegments = segments
         viewModel.transcriptionState.speakerAssignments = [
@@ -1895,13 +1897,13 @@ struct ContentViewModelTests {
         let store = CaptionMateProjectStore(rootURL: rootURL.appendingPathComponent("Projects", isDirectory: true))
         let viewModel = ContentViewModel(projectStore: store)
         let firstSegments = [
-            TranscriptionSegment(start: 0.0, end: 1.0, text: "First project"),
+            CaptionSegment(start: 0.0, end: 1.0, text: "First project"),
         ]
-        viewModel.transcriptionResult = TranscriptionResult(
+        viewModel.transcriptionResult = Transcript(
             text: "First project",
             segments: firstSegments,
             language: "en",
-            timings: TranscriptionTimings()
+            timings: TranscriptTimings()
         )
         viewModel.transcriptionState.confirmedSegments = firstSegments
         viewModel.audioState.audioFileName = "First"
@@ -1970,7 +1972,7 @@ struct ContentViewModelTests {
 
     @Test("자막 export 줄바꿈 정리 테스트") @MainActor
     func testWrappedSubtitleTextUsesPresetLimits() throws {
-        let wrapped = ContentViewModel.wrappedSubtitleText(
+        let wrapped = SubtitleExportRequest.wrappedSubtitleText(
             "This is a long subtitle line that should be wrapped into short readable chunks",
             maxLineLength: 20,
             maxLines: 2
@@ -2042,8 +2044,8 @@ struct ContentViewModelTests {
     func testSpeakerReviewIssuesBeforeExport(includeLabels: Bool) throws {
         let viewModel = ContentViewModel()
         let segments = [
-            TranscriptionSegment(start: 0, end: 1, text: "first"),
-            TranscriptionSegment(start: 1, end: 2, text: "second"),
+            CaptionSegment(start: 0, end: 1, text: "first"),
+            CaptionSegment(start: 1, end: 2, text: "second"),
         ]
         let originalEnabled = viewModel.enableSpeakerDiarization
         let originalInclude = viewModel.includeSpeakerLabelsInExport
@@ -2078,7 +2080,7 @@ struct ContentViewModelTests {
     func testFocusingSubtitleIssueEntersEditingMode() throws {
         let viewModel = ContentViewModel()
         viewModel.transcriptionState.confirmedSegments = [
-            TranscriptionSegment(start: 0, end: 0, text: ""),
+            CaptionSegment(start: 0, end: 0, text: ""),
         ]
         let issue = try #require(viewModel.refreshSubtitleQualityIssues().first)
 
@@ -2104,17 +2106,17 @@ struct ContentViewModelTests {
         This subtitle line is intentionally long so the quick fix can split it into two readable subtitle segments for review.
         """
         let segments = [
-            TranscriptionSegment(start: 0.0, end: 1.0, text: "   "),
-            TranscriptionSegment(start: 0.0, end: 2.0, text: " first speaker line "),
-            TranscriptionSegment(start: 1.5, end: 1.4, text: "second speaker line"),
-            TranscriptionSegment(start: 2.0, end: 12.0, text: longText),
+            CaptionSegment(start: 0.0, end: 1.0, text: "   "),
+            CaptionSegment(start: 0.0, end: 2.0, text: " first speaker line "),
+            CaptionSegment(start: 1.5, end: 1.4, text: "second speaker line"),
+            CaptionSegment(start: 2.0, end: 12.0, text: longText),
         ]
 
-        viewModel.transcriptionResult = TranscriptionResult(
+        viewModel.transcriptionResult = Transcript(
             text: segments.map(\.text).joined(separator: " "),
             segments: segments,
             language: "en",
-            timings: TranscriptionTimings()
+            timings: TranscriptTimings()
         )
         viewModel.transcriptionState.confirmedSegments = segments
         viewModel.transcriptionState.speakerAssignments = [
@@ -2201,7 +2203,7 @@ struct ContentViewModelTests {
         }
 
         viewModel.transcriptionState.confirmedSegments = [
-            TranscriptionSegment(start: 0, end: 1, text: "Hello"),
+            CaptionSegment(start: 0, end: 1, text: "Hello"),
         ]
         viewModel.transcriptionState.speakerAssignments = [
             SpeakerSegmentAssignment(speakerID: 0),
@@ -2491,7 +2493,7 @@ struct ContentViewModelTests {
         #expect(model.setupModel == nil)
         model.selectedModel = NanoModelStore.id
         #expect(model.setupModel == NanoModelStore.id)
-        let cues = [TranscriptionSegment(start: 0, end: 2, text: "Corrected")]
+        let cues = [CaptionSegment(start: 0, end: 2, text: "Corrected")]
         model.transcriptionState.confirmedSegments = cues
         model.transcriptionResult = .init(text: "Corrected", segments: cues, language: "ko", timings: .init())
         await model.releaseModel()
@@ -3179,7 +3181,7 @@ struct ContentViewModelTests {
         model.publishModelLoadCompletionForTesting(model: NanoModelStore.id,
                                                     operationID: model.beginModelLoadOperationForTesting())
         let names = model.modelManagementState.availableLanguages
-        let codes = names.compactMap { Constants.languages[$0] }
+        let codes = names.compactMap { SpeechModels.languages[$0] }
         #expect(Set(codes) == NanoModelStore.languages)
         #expect(names.count == Set(codes).count)
         #expect(TranscriptionLanguageSelection.resolvedValue(selectedLanguage: "mandarin", availableLanguages: names) == "chinese")
@@ -3258,8 +3260,8 @@ struct SpeakerDiarizationTests {
     @Test("화자 매핑은 입력 자막 순서와 무관하게 원래 순서로 결과를 반환한다")
     func testSpeakerAssignmentMapperHandlesOutOfOrderSegments() throws {
         let transcriptionSegments = [
-            TranscriptionSegment(start: 2, end: 3, text: "later"),
-            TranscriptionSegment(start: 0, end: 1, text: "earlier"),
+            CaptionSegment(start: 2, end: 3, text: "later"),
+            CaptionSegment(start: 0, end: 1, text: "earlier"),
         ]
         let timelineSegments = [
             SpeakerTimelineSegment(speakerID: 0, start: 0, end: 1),
@@ -3277,7 +3279,7 @@ struct SpeakerDiarizationTests {
     @Test("화자 매핑은 세그먼트 내부 화자 변경보다 편집 가능한 자막 경계를 우선한다")
     func testSegmentLevelMapperPreservesEditedCaptionBoundaries() throws {
         let transcriptionSegments = [
-            TranscriptionSegment(start: 0, end: 10, text: "one edited caption"),
+            CaptionSegment(start: 0, end: 10, text: "one edited caption"),
         ]
         let timelineSegments = [
             SpeakerTimelineSegment(speakerID: 0, start: 0, end: 4),
@@ -3297,9 +3299,9 @@ struct SpeakerDiarizationTests {
     @Test("화자분리 세그먼트 매핑 테스트")
     func testSpeakerAssignmentMapperLeavesUnmatchedSpeechUnassigned() throws {
         let transcriptionSegments = [
-            TranscriptionSegment(start: 0, end: 2, text: "first"),
-            TranscriptionSegment(start: 2, end: 4, text: "second"),
-            TranscriptionSegment(start: 40, end: 41, text: "no matching speech"),
+            CaptionSegment(start: 0, end: 2, text: "first"),
+            CaptionSegment(start: 2, end: 4, text: "second"),
+            CaptionSegment(start: 40, end: 41, text: "no matching speech"),
         ]
         let timelineSegments = [
             SpeakerTimelineSegment(speakerID: 0, start: 0, end: 2),
@@ -3321,9 +3323,9 @@ struct SpeakerDiarizationTests {
     @Test("화자분리 매핑은 시간 순서가 섞인 타임라인도 안정적으로 처리한다")
     func testSpeakerAssignmentMapperSortsTimelineBeforeLinearScan() throws {
         let transcriptionSegments = [
-            TranscriptionSegment(start: 0, end: 1, text: "first"),
-            TranscriptionSegment(start: 1, end: 2, text: "second"),
-            TranscriptionSegment(start: 2, end: 3, text: "third"),
+            CaptionSegment(start: 0, end: 1, text: "first"),
+            CaptionSegment(start: 1, end: 2, text: "second"),
+            CaptionSegment(start: 2, end: 3, text: "third"),
         ]
         let timelineSegments = [
             SpeakerTimelineSegment(speakerID: 2, start: 2, end: 3),
@@ -3348,19 +3350,19 @@ struct SpeakerDiarizationTests {
         let speakerA = SpeakerSegmentAssignment(speakerID: 5)
         let speakerB = SpeakerSegmentAssignment(speakerID: 2)
         let sourceSegments = splitSource ? [
-            TranscriptionSegment(start: 0, end: 2, text: "A first"),
-            TranscriptionSegment(start: 2, end: 4, text: "A second"),
-            TranscriptionSegment(start: 4, end: 7, text: "B"),
+            CaptionSegment(start: 0, end: 2, text: "A first"),
+            CaptionSegment(start: 2, end: 4, text: "A second"),
+            CaptionSegment(start: 4, end: 7, text: "B"),
         ] : [
-            TranscriptionSegment(start: 0, end: 4, text: "A"),
-            TranscriptionSegment(start: 4, end: 7, text: "B"),
+            CaptionSegment(start: 0, end: 4, text: "A"),
+            CaptionSegment(start: 4, end: 7, text: "B"),
         ]
         let assignments: [SpeakerSegmentAssignment?] = splitSource
             ? [speakerA, speakerA, speakerB]
             : [speakerA, speakerB]
 
         let preserved = SpeakerAssignmentMapper.preservedAssignments(
-            for: [TranscriptionSegment(start: 0, end: 7, text: "merged")],
+            for: [CaptionSegment(start: 0, end: 7, text: "merged")],
             from: sourceSegments,
             assignments: assignments
         )
@@ -3372,14 +3374,14 @@ struct SpeakerDiarizationTests {
     func testPreservedAssignmentsLeavesZeroOverlapUnassigned() {
         let preserved = SpeakerAssignmentMapper.preservedAssignments(
             for: [
-                TranscriptionSegment(start: -1, end: 0, text: "before"),
-                TranscriptionSegment(start: 2, end: 4, text: "gap"),
-                TranscriptionSegment(start: 7, end: 8, text: "after"),
-                TranscriptionSegment(start: 1, end: 1, text: "zero duration"),
+                CaptionSegment(start: -1, end: 0, text: "before"),
+                CaptionSegment(start: 2, end: 4, text: "gap"),
+                CaptionSegment(start: 7, end: 8, text: "after"),
+                CaptionSegment(start: 1, end: 1, text: "zero duration"),
             ],
             from: [
-                TranscriptionSegment(start: 0, end: 2, text: "A"),
-                TranscriptionSegment(start: 4, end: 7, text: "B"),
+                CaptionSegment(start: 0, end: 2, text: "A"),
+                CaptionSegment(start: 4, end: 7, text: "B"),
             ],
             assignments: [
                 SpeakerSegmentAssignment(speakerID: 5),
@@ -3395,11 +3397,11 @@ struct SpeakerDiarizationTests {
         let higherID = SpeakerSegmentAssignment(speakerID: 5)
         let lowerID = SpeakerSegmentAssignment(speakerID: 2)
         let preserved = SpeakerAssignmentMapper.preservedAssignments(
-            for: [TranscriptionSegment(start: 0, end: 4, text: "tie")],
+            for: [CaptionSegment(start: 0, end: 4, text: "tie")],
             from: [
-                TranscriptionSegment(start: 0, end: 2, text: "higher ID"),
-                TranscriptionSegment(start: 2, end: 3, text: "lower ID first"),
-                TranscriptionSegment(start: 3, end: 4, text: "lower ID second"),
+                CaptionSegment(start: 0, end: 2, text: "higher ID"),
+                CaptionSegment(start: 2, end: 3, text: "lower ID first"),
+                CaptionSegment(start: 3, end: 4, text: "lower ID second"),
             ],
             assignments: [higherID, lowerID, lowerID]
         )
@@ -3413,14 +3415,14 @@ struct SpeakerDiarizationTests {
         let speakerB = SpeakerSegmentAssignment(speakerID: 2)
         let preserved = SpeakerAssignmentMapper.preservedAssignments(
             for: [
-                TranscriptionSegment(start: 4, end: 7, text: "later"),
-                TranscriptionSegment(start: 0, end: 7, text: "merged"),
-                TranscriptionSegment(start: 0, end: 2, text: "earlier"),
+                CaptionSegment(start: 4, end: 7, text: "later"),
+                CaptionSegment(start: 0, end: 7, text: "merged"),
+                CaptionSegment(start: 0, end: 2, text: "earlier"),
             ],
             from: [
-                TranscriptionSegment(start: 0, end: 2, text: "A first"),
-                TranscriptionSegment(start: 2, end: 4, text: "A second"),
-                TranscriptionSegment(start: 4, end: 7, text: "B"),
+                CaptionSegment(start: 0, end: 2, text: "A first"),
+                CaptionSegment(start: 2, end: 4, text: "A second"),
+                CaptionSegment(start: 4, end: 7, text: "B"),
             ],
             assignments: [speakerA, speakerA, speakerB]
         )
@@ -3430,7 +3432,7 @@ struct SpeakerDiarizationTests {
 
     @Test("Mixed-speaker review accumulates acoustic overlap and requires two qualifying clusters")
     func testMixedSpeakerReviewUsesAccumulatedDuration() {
-        let segment = TranscriptionSegment(start: 0, end: 10, text: "A mixed cue")
+        let segment = CaptionSegment(start: 0, end: 10, text: "A mixed cue")
         let timeline = [
             SpeakerTimelineSegment(speakerID: 7, start: 2, end: 2.5),
             SpeakerTimelineSegment(speakerID: 2, start: 3, end: 8),
@@ -3453,7 +3455,7 @@ struct SpeakerDiarizationTests {
 
     @Test("Mixed-speaker review applies the quarter-second floor without labeling a single voice")
     func testMixedSpeakerReviewFloorAndSingleVoice() {
-        let segment = TranscriptionSegment(start: 0, end: 2, text: "A short cue")
+        let segment = CaptionSegment(start: 0, end: 2, text: "A short cue")
         #expect(SpeakerAssignmentMapper.speakerIDsNeedingReview(
             for: segment, from: [
                 .init(speakerID: 3, start: 0, end: 1.75),
@@ -3499,15 +3501,15 @@ struct SpeakerDiarizationTests {
         }
     }
 
-    private func wordTimedBoundarySegment() -> TranscriptionSegment {
+    private func wordTimedBoundarySegment() -> CaptionSegment {
         let words = [
-            WordTiming(word: "First", tokens: [101, 102], start: 0.25, end: 1, probability: 0.95),
-            WordTiming(word: " second", tokens: [201], start: 1.25, end: 2, probability: 0.85),
-            WordTiming(word: " third", tokens: [301], start: 2.5, end: 3, probability: 0.75),
-            WordTiming(word: " fourth", tokens: [401, 402], start: 3.25, end: 4, probability: 0.65),
+            CaptionWord(word: "First", tokens: [101, 102], start: 0.25, end: 1, probability: 0.95),
+            CaptionWord(word: " second", tokens: [201], start: 1.25, end: 2, probability: 0.85),
+            CaptionWord(word: " third", tokens: [301], start: 2.5, end: 3, probability: 0.75),
+            CaptionWord(word: " fourth", tokens: [401, 402], start: 3.25, end: 4, probability: 0.65),
         ]
         let tokens = words.flatMap(\.tokens)
-        return TranscriptionSegment(
+        return CaptionSegment(
             id: 7, seek: 48000, start: 0, end: 4.5,
             text: " First  second\nthird\tfourth ",
             tokens: tokens, tokenLogProbs: tokens.map { [$0: -0.2] },
@@ -3550,10 +3552,10 @@ struct SpeakerDiarizationTests {
         ]
         for fixture in fixtures {
             let words = [
-                WordTiming(word: fixture.words[0], tokens: [10], start: 0.1, end: 0.8, probability: 0.9),
-                WordTiming(word: fixture.words[1], tokens: [20, 21], start: 1.2, end: 1.8, probability: 0.8),
+                CaptionWord(word: fixture.words[0], tokens: [10], start: 0.1, end: 0.8, probability: 0.9),
+                CaptionWord(word: fixture.words[1], tokens: [20, 21], start: 1.2, end: 1.8, probability: 0.8),
             ]
-            let segment = TranscriptionSegment(start: 0, end: 2, text: fixture.text, words: words)
+            let segment = CaptionSegment(start: 0, end: 2, text: fixture.text, words: words)
             let acousticParts = try #require(SpeakerAssignmentMapper.splitAtSpeakerChanges(
                 segment, from: [.init(speakerID: 0, start: 0, end: 1), .init(speakerID: 1, start: 1, end: 2)]
             ))
@@ -3619,7 +3621,7 @@ struct SpeakerDiarizationTests {
         let timeline: [SpeakerTimelineSegment] = [
             .init(speakerID: 0, start: 0, end: 2.25), .init(speakerID: 1, start: 2.25, end: 4.5),
         ]
-        let missingWords: [[WordTiming]?] = [nil, [], [words[0]]]
+        let missingWords: [[CaptionWord]?] = [nil, [], [words[0]]]
         for missing in missingWords {
             var segment = original
             segment.words = missing
@@ -3670,7 +3672,7 @@ struct SpeakerDiarizationTests {
             #expect(SpeakerAssignmentMapper.splitAtSpeakerChanges(segment, from: timeline) == nil)
             #expect(SpeakerAssignmentMapper.splitAtWordBoundary(segment, near: 2.25) == nil)
         }
-        let normalizedText = TranscriptionSegment(start: 0, end: 2, text: "café encore", words: [
+        let normalizedText = CaptionSegment(start: 0, end: 2, text: "café encore", words: [
             .init(word: "cafe\u{301}", tokens: [1], start: 0.1, end: 0.8, probability: 0.9),
             .init(word: " encore", tokens: [2], start: 1.2, end: 1.8, probability: 0.8),
         ])
@@ -3754,18 +3756,18 @@ struct CaptionMateSidecarServiceTests {
 
         let mediaURL = directoryURL.appendingPathComponent("clip.wav")
         let segments = [
-            TranscriptionSegment(start: 0.25, end: 1.75, text: "Hello", words: [
+            CaptionSegment(start: 0.25, end: 1.75, text: "Hello", words: [
                 .init(word: "Hello", tokens: [10, 11], start: 0.3, end: 1.7, probability: 0.9),
             ]),
-            TranscriptionSegment(start: 2.0, end: 3.5, text: "World", words: [
+            CaptionSegment(start: 2.0, end: 3.5, text: "World", words: [
                 .init(word: "World", tokens: [20], start: 2.1, end: 3.4, probability: 0.8),
             ]),
         ]
-        let result = TranscriptionResult(
+        let result = Transcript(
             text: "Hello World",
             segments: segments,
             language: "en",
-            timings: TranscriptionTimings()
+            timings: TranscriptTimings()
         )
         let analysis = SpeakerAnalysisRecord(
             timeline: [
@@ -3848,7 +3850,7 @@ struct CaptionMateSidecarServiceTests {
             #expect(restored.segments[0].words == nil)
         } else {
             #expect(restored.segments[0].words == [
-                WordTiming(word: "Hello", tokens: [10, 11], start: 0.25, end: 1.75, probability: 0.9),
+                CaptionWord(word: "Hello", tokens: [10, 11], start: 0.25, end: 1.75, probability: 0.9),
             ])
         }
         #expect(try JSONDecoder().decode(CaptionMateSidecar.self, from: JSONEncoder().encode(restored)) == restored)
@@ -4127,7 +4129,7 @@ final class SpeakerDiarizationIntegrationSmokeTests: XCTestCase {
             throw XCTSkip("Speaker diarization model is not installed or needs repair.")
         }
 
-        let audioSamples = try AudioProcessor.loadAudioAsFloatArray(fromPath: audioPath)
+        let audioSamples = try AudioWindowReader.samples(at: audioPath)
         XCTAssertGreaterThan(audioSamples.count, 16_000, "Use at least one second of audio.")
 
         let expectedSpeakerCount = environment["CAPTIONMATE_SPEAKER_SMOKE_COUNT"]
@@ -4151,18 +4153,18 @@ struct PerformanceSmokeTests {
         let viewModel = ContentViewModel()
         let segmentCount = 8_000
         let segments = (0 ..< segmentCount).map { index in
-            TranscriptionSegment(
+            CaptionSegment(
                 start: Float(index) * 2.5,
                 end: Float(index) * 2.5 + 2.0,
                 text: "hello caption \(index)"
             )
         }
 
-        viewModel.transcriptionResult = TranscriptionResult(
+        viewModel.transcriptionResult = Transcript(
             text: segments.map(\.text).joined(separator: " "),
             segments: segments,
             language: "en",
-            timings: TranscriptionTimings()
+            timings: TranscriptTimings()
         )
         viewModel.transcriptionState.confirmedSegments = segments
         viewModel.transcriptionState.speakerAssignments = Array(
@@ -4241,9 +4243,9 @@ struct SubtitleQualityCheckerTests {
     @Test("자막 품질 검사 경고와 에러 테스트")
     func testSubtitleQualityCheckerFindsCommonIssues() throws {
         let issues = SubtitleQualityChecker.check(segments: [
-            TranscriptionSegment(start: 0, end: 0.4, text: "This subtitle is far too fast to read comfortably"),
-            TranscriptionSegment(start: 0.3, end: 2.0, text: ""),
-            TranscriptionSegment(start: 3.0, end: 2.0, text: "bad timing"),
+            CaptionSegment(start: 0, end: 0.4, text: "This subtitle is far too fast to read comfortably"),
+            CaptionSegment(start: 0.3, end: 2.0, text: ""),
+            CaptionSegment(start: 3.0, end: 2.0, text: "bad timing"),
         ])
 
         #expect(issues.contains { $0.kind == .shortDuration })
@@ -4263,14 +4265,14 @@ struct TextDocumentWriterTests {
         let outputDirectory = try makeOutputDirectory()
         defer { try? FileManager.default.removeItem(at: outputDirectory) }
 
-        let result = TranscriptionResult(
+        let result = Transcript(
             text: "Hello World",
             segments: [
-                TranscriptionSegment(start: 0, end: 1.5, text: "Hello"),
-                TranscriptionSegment(start: 2, end: 3.25, text: "World"),
+                CaptionSegment(start: 0, end: 1.5, text: "Hello"),
+                CaptionSegment(start: 2, end: 3.25, text: "World"),
             ],
             language: "en",
-            timings: TranscriptionTimings()
+            timings: TranscriptTimings()
         )
         let writer = WritePlainText(outputDir: outputDirectory.path)
 
@@ -4293,13 +4295,13 @@ struct TextDocumentWriterTests {
         let outputDirectory = try makeOutputDirectory()
         defer { try? FileManager.default.removeItem(at: outputDirectory) }
 
-        let result = TranscriptionResult(
+        let result = Transcript(
             text: "A&B",
             segments: [
-                TranscriptionSegment(start: 0, end: 1, text: "A&B <caption>"),
+                CaptionSegment(start: 0, end: 1, text: "A&B <caption>"),
             ],
             language: "en",
-            timings: TranscriptionTimings()
+            timings: TranscriptTimings()
         )
         let writer = WriteDOC(outputDir: outputDirectory.path)
 
@@ -4332,7 +4334,7 @@ struct FCPXMLWriterTests {
         let subtitleText = "A&B <C> \"quote\""
         let xml = try writeFCPXML(
             segments: [
-                TranscriptionSegment(start: 0, end: 1.5, text: subtitleText),
+                CaptionSegment(start: 0, end: 1.5, text: subtitleText),
             ],
             frameRate: 30,
             fileName: "fcpxml_escape_test"
@@ -4351,16 +4353,16 @@ struct FCPXMLWriterTests {
     func testFCPXMLSequenceContainsCoTimedCaptions(wordTimed: Bool) throws {
         let xml = try writeFCPXML(
             segments: [
-                TranscriptionSegment(
+                CaptionSegment(
                     start: 1, end: 20, text: "Long caption.",
                     words: wordTimed ? [
-                        WordTiming(word: "Long caption.", tokens: [1], start: 1, end: 20, probability: 1),
+                        CaptionWord(word: "Long caption.", tokens: [1], start: 1, end: 20, probability: 1),
                     ] : nil
                 ),
-                TranscriptionSegment(
+                CaptionSegment(
                     start: 1, end: 2, text: "Short caption.",
                     words: wordTimed ? [
-                        WordTiming(word: "Short caption.", tokens: [2], start: 1, end: 2, probability: 1),
+                        CaptionWord(word: "Short caption.", tokens: [2], start: 1, end: 2, probability: 1),
                     ] : nil
                 ),
             ],
@@ -4389,7 +4391,7 @@ struct FCPXMLWriterTests {
     func testFCPXMLWriterUsesReasonableFractionalSecondsFor2997FPS() throws {
         let xml = try writeFCPXML(
             segments: [
-                TranscriptionSegment(start: 0.5, end: 1.0, text: "half second"),
+                CaptionSegment(start: 0.5, end: 1.0, text: "half second"),
             ],
             frameRate: 29.97,
             fileName: "fcpxml_2997_test"
@@ -4424,8 +4426,8 @@ struct FCPXMLWriterTests {
     func testFCPXMLWriterSkipsBlankSegmentsWithoutCrashing() throws {
         let xml = try writeFCPXML(
             segments: [
-                TranscriptionSegment(start: 0, end: 1, text: ""),
-                TranscriptionSegment(start: 1, end: 2, text: " \n\t "),
+                CaptionSegment(start: 0, end: 1, text: ""),
+                CaptionSegment(start: 1, end: 2, text: " \n\t "),
             ],
             frameRate: 30,
             fileName: "fcpxml_blank_segments_test"
@@ -4449,11 +4451,11 @@ struct FCPXMLWriterTests {
         }
 
         let writer = WriteFCPXML(outputDir: outputDirectory.path, frameRate: 30)
-        let result = TranscriptionResult(
+        let result = Transcript(
             text: "escape",
-            segments: [TranscriptionSegment(start: 0, end: 1, text: "escape")],
+            segments: [CaptionSegment(start: 0, end: 1, text: "escape")],
             language: "en",
-            timings: TranscriptionTimings()
+            timings: TranscriptTimings()
         )
 
         switch writer.write(result: result, to: "../escape", options: nil) {
@@ -4479,11 +4481,11 @@ struct FCPXMLWriterTests {
 
         for frameRate in [0.0, -24.0, Double.nan, Double.infinity] {
             let writer = WriteFCPXML(outputDir: outputDirectory.path, frameRate: frameRate)
-            let result = TranscriptionResult(
+            let result = Transcript(
                 text: "invalid",
-                segments: [TranscriptionSegment(start: 0, end: 1, text: "invalid")],
+                segments: [CaptionSegment(start: 0, end: 1, text: "invalid")],
                 language: "en",
-                timings: TranscriptionTimings()
+                timings: TranscriptTimings()
             )
 
             switch writer.write(result: result, to: "invalid", options: nil) {
@@ -4496,7 +4498,7 @@ struct FCPXMLWriterTests {
     }
 
     private func writeFCPXML(
-        segments: [TranscriptionSegment],
+        segments: [CaptionSegment],
         frameRate: Double,
         fileName: String
     ) throws -> String {
@@ -4508,11 +4510,11 @@ struct FCPXMLWriterTests {
             try? FileManager.default.removeItem(at: outputDirectory)
         }
 
-        let result = TranscriptionResult(
+        let result = Transcript(
             text: segments.map { $0.text }.joined(separator: " "),
             segments: segments,
             language: "ko",
-            timings: TranscriptionTimings()
+            timings: TranscriptTimings()
         )
         let writer = WriteFCPXML(outputDir: outputDirectory.path, frameRate: frameRate)
 
@@ -4737,9 +4739,9 @@ struct TranscriptionReadBlockTests {
     @Test("화자 정보가 없으면 연속 자막을 하나의 읽기 문단으로 합친다")
     func testGroupsSegmentsWithoutSpeakerAssignmentsIntoOneBlock() {
         let segments = [
-            TranscriptionSegment(start: 0, end: 1, text: " First sentence. "),
-            TranscriptionSegment(start: 1, end: 2, text: "Second sentence."),
-            TranscriptionSegment(start: 2, end: 3, text: "Third sentence."),
+            CaptionSegment(start: 0, end: 1, text: " First sentence. "),
+            CaptionSegment(start: 1, end: 2, text: "Second sentence."),
+            CaptionSegment(start: 2, end: 3, text: "Third sentence."),
         ]
 
         let blocks = TranscriptionReadBlock.grouped(
@@ -4757,10 +4759,10 @@ struct TranscriptionReadBlockTests {
     @Test("같은 화자의 연속 자막만 합치고 화자 변경 지점은 유지한다")
     func testGroupsAdjacentSegmentsBySpeakerTurn() {
         let segments = [
-            TranscriptionSegment(start: 0, end: 1, text: "Opening."),
-            TranscriptionSegment(start: 1, end: 2, text: "First reply."),
-            TranscriptionSegment(start: 2, end: 3, text: "More detail."),
-            TranscriptionSegment(start: 3, end: 4, text: "Closing."),
+            CaptionSegment(start: 0, end: 1, text: "Opening."),
+            CaptionSegment(start: 1, end: 2, text: "First reply."),
+            CaptionSegment(start: 2, end: 3, text: "More detail."),
+            CaptionSegment(start: 3, end: 4, text: "Closing."),
         ]
         let assignments = [
             SpeakerSegmentAssignment(speakerID: 0),
@@ -5295,7 +5297,7 @@ struct CaptionMatePreservationRegressionTests {
         let viewModel = ContentViewModel(projectStore: store, speakerModelRootURL: nil)
         viewModel.audioState.audioFileName = "Readable original"
         viewModel.transcriptionState.confirmedSegments = [
-            TranscriptionSegment(start: 0, end: 1, text: "Readable original"),
+            CaptionSegment(start: 0, end: 1, text: "Readable original"),
         ]
         let saved = try #require(viewModel.saveCurrentProject(showMessage: false))
         let savedURL = rootURL.appendingPathComponent(saved.id).appendingPathExtension(CaptionMateProjectStore.pathExtension)
@@ -5353,14 +5355,14 @@ struct CaptionMatePreservationRegressionTests {
         let exportURL = rootURL.appendingPathComponent(fileName).appendingPathExtension(fileExtension)
         let sidecarURL = rootURL.appendingPathComponent(fileName).appendingPathExtension(CaptionMateSidecarService.pathExtension)
         let segments = [
-            TranscriptionSegment(start: 0, end: 1.5, text: "안녕하세요"),
-            TranscriptionSegment(start: 2, end: 3.5, text: "회의를 시작합니다"),
+            CaptionSegment(start: 0, end: 1.5, text: "안녕하세요"),
+            CaptionSegment(start: 2, end: 3.5, text: "회의를 시작합니다"),
         ]
-        let result = TranscriptionResult(
+        let result = Transcript(
             text: segments.map(\.text).joined(separator: " "),
             segments: segments,
             language: "ko",
-            timings: TranscriptionTimings()
+            timings: TranscriptTimings()
         )
         let assignments: [SpeakerSegmentAssignment?] = [
             SpeakerSegmentAssignment(speakerID: 0), SpeakerSegmentAssignment(speakerID: 1),

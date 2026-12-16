@@ -22,7 +22,6 @@
 //
 
 import SwiftUI
-import WhisperKit
 
 // 공통 행: 좌측 라벨(+정보) • 우측 컨트롤 정렬
 private struct SettingRow<Control: View>: View {
@@ -50,8 +49,7 @@ struct SettingsView: View {
     @State private var showDictionary = false
 
     private var tokenLimit: Int {
-        min(viewModel.whisperKit?.textDecoder.kvCacheMaxSequenceLength ?? Constants.maxTokenContext,
-            Constants.maxTokenContext)
+        viewModel.engine?.tokenLimit ?? SpeechModels.defaultTokenLimit
     }
 
     var body: some View {
@@ -81,7 +79,7 @@ struct SettingsView: View {
                         CaptionDictionaryView(viewModel: viewModel, manageOnly: true)
                     }
 
-                    if !viewModel.isNanoLoaded {
+                    if viewModel.showsDecoderSettings {
                         Divider()
 
                         DisclosureGroup(isExpanded: $showExpertOptions) {
@@ -125,8 +123,8 @@ struct SettingsView: View {
                                     VStack(spacing: 12) {
                                         SettingRow(title: "Chunking Strategy", infoKey: "info.chunking_strategy") {
                                             Picker("Chunking Strategy", selection: $viewModel.chunkingStrategy) {
-                                                Text("None").tag(ChunkingStrategy.none)
-                                                Text("VAD").tag(ChunkingStrategy.vad)
+                                                Text("None").tag(AudioChunking.none)
+                                                Text("VAD").tag(AudioChunking.vad)
                                             }
                                             .labelsHidden()
                                             .frame(width: 160)

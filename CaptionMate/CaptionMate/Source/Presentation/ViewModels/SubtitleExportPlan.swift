@@ -15,8 +15,8 @@
 //
 
 import AppKit
+import CaptionMateKit
 import Foundation
-import WhisperKit
 
 /// The review and the save panel edit a draft, never the document or its stored preferences.
 struct SubtitleExportOptions: Equatable, Sendable {
@@ -75,7 +75,7 @@ struct SubtitleExportOptions: Equatable, Sendable {
 
 /// Copy-on-write snapshot. Only inputs that affect the writer's cues or their review belong here.
 struct SubtitleExportRequest: Equatable, Sendable {
-    let segments: [TranscriptionSegment]
+    let segments: [CaptionSegment]
     let assignments: [SpeakerSegmentAssignment?]
     let speakerNames: [Int: String]
     let documentIssues: [SubtitleQualityIssue]
@@ -166,27 +166,61 @@ struct SubtitleExportRequest: Equatable, Sendable {
         return Int((start - floor(start)) * 1000) < Int((end - floor(end)) * 1000)
     }
 
+    static func wrappedSubtitleText(
+        _ text: String,
+        maxLineLength: Int,
+        maxLines: Int
+    ) -> String {
+        // Explicit breaks (including bilingual pairs) are authored layout, not wrapping hints.
+        if text.contains(where: \.isNewline) {
+            return text.split(whereSeparator: \.isNewline)
+                .map { $0.trimmingCharacters(in: .whitespaces) }
+                .filter { !$0.isEmpty }.joined(separator: "\n")
+        }
+        guard text.contains(where: \.isWhitespace) else { return text }
+        var wrapped = ""
+        var length = 0
+        var line = 1
+        for word in text.split(whereSeparator: \.isWhitespace) {
+            let count = word.count
+            if length > 0 {
+                if length + 1 + count > maxLineLength && (maxLines <= 0 || line < maxLines) {
+                    wrapped.append("\n")
+                    line += 1
+                    length = 0
+                } else {
+                    // Keep overflow visible on the last line; review warns instead of truncating it.
+                    wrapped.append(" ")
+                    length += 1
+                }
+            }
+            wrapped.append(contentsOf: word)
+            length += count
+        }
+        return wrapped
+    }
+
     private func outputText(_ raw: String, assignment: SpeakerSegmentAssignment?, name: String?) -> String {
         let text = SpeakerLabelFormatter.prefixedText(
             raw, assignment: assignment, speakerName: name, includeSpeakerLabel: includeLabels
         )
         guard format.supportsCaptionLayout else { return text }
-        return ContentViewModel.wrappedSubtitleText(
+        return Self.wrappedSubtitleText(
             text, maxLineLength: preset.maxLineLength, maxLines: preset.maxLines
         )
     }
 
     /// A partial or stale alignment must not silently substitute old text or drop part of an edit.
     private func outputWords(
-        for segment: TranscriptionSegment,
+        for segment: CaptionSegment,
         assignment: SpeakerSegmentAssignment?,
         name: String?
-    ) -> [WordTiming]? {
+    ) -> [CaptionWord]? {
         guard let words = segment.words, !words.isEmpty else { return nil }
         var remaining = segment.text[...]
         var previousStart = segment.start
         var hasWord = false
-        var clean: [WordTiming] = []
+        var clean: [CaptionWord] = []
         if wordOutput { clean.reserveCapacity(words.count) }
         for var word in words {
             let surface = word.word.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -238,7 +272,7 @@ struct SubtitleExportPlan: Sendable {
     }
 
     let request: SubtitleExportRequest
-    fileprivate(set) var segments: [TranscriptionSegment] = []
+    fileprivate(set) var segments: [CaptionSegment] = []
     fileprivate(set) var cues: [Cue] = []
     fileprivate(set) var overflowCues: [Int] = []
     fileprivate(set) var fallbackCues: [Int] = []

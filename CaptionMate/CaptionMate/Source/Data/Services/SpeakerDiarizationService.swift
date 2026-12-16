@@ -15,8 +15,7 @@
 //
 
 import Foundation
-import SpeakerKit
-import WhisperKit
+import CaptionMateKit
 
 struct SpeakerTimelineSegment: Codable, Equatable, Sendable {
     let speakerID: Int
@@ -46,91 +45,14 @@ enum SpeakerDiarizationServiceError: LocalizedError {
     }
 }
 
-struct SpeakerDiarizationService {
-    let modelRootURL: URL
-
-    func diarize(
-        audioSamples: [Float],
-        expectedSpeakerCount: Int? = nil,
-        progressHandler: (@Sendable (Progress) -> Void)? = nil
-    ) async throws -> [SpeakerTimelineSegment] {
-        try Task.checkCancellation()
-        let fileSnapshot = SpeakerDiarizationModelStore.fileSnapshot(for: modelRootURL)
-        let report = SpeakerDiarizationModelStore.validationReport(for: modelRootURL)
-        guard report.isValid else {
-            throw SpeakerDiarizationServiceError.modelUnavailable(SpeakerDiarizationModelFailure(
-                rootURL: modelRootURL,
-                invalidRelativePaths: report.missingRelativePaths,
-                fileSnapshot: fileSnapshot
-            ))
-        }
-
-        let config = PyannoteConfig(
-            modelRepo: SpeakerDiarizationModelStore.repoName,
-            modelFolder: modelRootURL.path,
-            download: false,
-            load: false,
-            verbose: false,
-            // Carry overlapping analysis windows across chunk boundaries.
-            fullRedundancy: true,
-            concurrentSegmenterWorkers: 1,
-            // Overlap the extra embedding work without parallel segmenter allocations.
-            concurrentEmbedderWorkers: 2
-        )
-
-        var loadedSpeakerKit: SpeakerKit?
-        do {
-            let speakerKit = try await SpeakerKit(config)
-            loadedSpeakerKit = speakerKit
-            let result = try await speakerKit.diarize(
-                audioArray: audioSamples,
-                options: PyannoteDiarizationOptions(
-                    numberOfSpeakers: expectedSpeakerCount,
-                    // Keep simultaneous voices for attribution and mixed-speaker review.
-                    useExclusiveReconciliation: false
-                ),
-                progressCallback: progressHandler
-            )
-            await speakerKit.unloadModels()
-            loadedSpeakerKit = nil
-            try Task.checkCancellation()
-            return result.segments.compactMap { segment in
-                guard let speakerID = segment.speaker.speakerId,
-                      segment.endTime > segment.startTime else {
-                    return nil
-                }
-                return SpeakerTimelineSegment(
-                    speakerID: speakerID,
-                    start: segment.startTime,
-                    end: segment.endTime
-                )
-            }
-        } catch {
-            await loadedSpeakerKit?.unloadModels()
-            throw Self.diagnosedError(error, modelRootURL: modelRootURL)
-        }
-    }
-
-    static func diagnosedError(
-        _ error: Error,
-        modelRootURL: URL,
-        expectedFileSHA256: [String: String] = SpeakerDiarizationModelStore.requiredFileSHA256
-    ) -> Error {
-        guard !(error is CancellationError), !Task.isCancelled else { return CancellationError() }
-        if let failure = SpeakerDiarizationModelStore.integrityFailure(
-            for: modelRootURL, expectedFileSHA256: expectedFileSHA256
-        ) {
-            return SpeakerDiarizationServiceError.modelUnavailable(failure)
-        }
-        return Task.isCancelled ? CancellationError() : error
-    }
-}
-
+typealias SpeakerAnalyzer = @Sendable (
+    [Float], Int?, (@Sendable (Progress) -> Void)?
+) async throws -> [SpeakerTimelineSegment]
 enum SpeakerAssignmentMapper {
     static let defaultGranularity: SpeakerAssignmentGranularity = .segmentOverlap
 
     static func assignments(
-        for transcriptionSegments: [TranscriptionSegment],
+        for transcriptionSegments: [CaptionSegment],
         from timelineSegments: [SpeakerTimelineSegment]
     ) -> [SpeakerSegmentAssignment?] {
         let sortedTimelineSegments = timelineSegments.lazy.filter {
@@ -182,7 +104,7 @@ enum SpeakerAssignmentMapper {
 
     // These are accumulated acoustic-overlap candidates, not calibrated confidence.
     static func speakerIDsNeedingReview(
-        for segment: TranscriptionSegment,
+        for segment: CaptionSegment,
         from timelineSegments: [SpeakerTimelineSegment]
     ) -> [Int] {
         guard isValidInterval(start: segment.start, end: segment.end) else { return [] }
@@ -208,9 +130,9 @@ enum SpeakerAssignmentMapper {
     }
 
     private static func speakerActivity(
-        for segment: TranscriptionSegment,
+        for segment: CaptionSegment,
         from timeline: ArraySlice<SpeakerTimelineSegment>,
-        words: [WordTiming]?
+        words: [CaptionWord]?
     ) -> [Int: Activity] {
         var activity: [Int: Activity] = [:]
         var firstWord = 0
@@ -252,8 +174,8 @@ enum SpeakerAssignmentMapper {
 
     private static func strongestSpeaker(
         in activity: [Int: Activity],
-        for segment: TranscriptionSegment,
-        words: [WordTiming]?
+        for segment: CaptionSegment,
+        words: [CaptionWord]?
     ) -> Int? {
         guard activity.count > 1 else { return activity.keys.first }
         let start = words?.first?.start ?? segment.start
@@ -291,9 +213,9 @@ enum SpeakerAssignmentMapper {
     }
 
     static func splitAtSpeakerChanges(
-        _ segment: TranscriptionSegment,
+        _ segment: CaptionSegment,
         from timelineSegments: [SpeakerTimelineSegment]
-    ) -> [TranscriptionSegment]? {
+    ) -> [CaptionSegment]? {
         guard let words = segment.words,
               let wordEnds = alignedWordEnds(in: segment, words: words),
               let runs = speakerRuns(for: segment, from: timelineSegments),
@@ -335,9 +257,9 @@ enum SpeakerAssignmentMapper {
     }
 
     static func splitAtWordBoundary(
-        _ segment: TranscriptionSegment,
+        _ segment: CaptionSegment,
         near time: Float
-    ) -> [TranscriptionSegment]? {
+    ) -> [CaptionSegment]? {
         guard time.isFinite, time > segment.start, time < segment.end,
               let words = segment.words,
               let wordEnds = alignedWordEnds(in: segment, words: words) else { return nil }
@@ -377,12 +299,12 @@ enum SpeakerAssignmentMapper {
     }
 
     static func preservedAssignments(
-        for targetSegments: [TranscriptionSegment],
-        from sourceSegments: [TranscriptionSegment],
+        for targetSegments: [CaptionSegment],
+        from sourceSegments: [CaptionSegment],
         assignments: [SpeakerSegmentAssignment?]
     ) -> [SpeakerSegmentAssignment?] {
         let sortedSources = sourceSegments.indices.compactMap { sourceIndex -> (
-            segment: TranscriptionSegment,
+            segment: CaptionSegment,
             assignment: SpeakerSegmentAssignment
         )? in
             guard assignments.indices.contains(sourceIndex),
@@ -441,8 +363,8 @@ enum SpeakerAssignmentMapper {
     }
 
     private static func alignedWordEnds(
-        in segment: TranscriptionSegment,
-        words: [WordTiming]
+        in segment: CaptionSegment,
+        words: [CaptionWord]
     ) -> [String.Index]? {
         guard words.count >= 2 else { return nil }
         var wordEnds: [String.Index] = []
@@ -452,8 +374,8 @@ enum SpeakerAssignmentMapper {
     }
 
     private static func hasAlignedWords(
-        in segment: TranscriptionSegment,
-        words: [WordTiming],
+        in segment: CaptionSegment,
+        words: [CaptionWord],
         onWordEnd: (String.Index) -> Void = { _ in }
     ) -> Bool {
         guard isValidInterval(start: segment.start, end: segment.end), !words.isEmpty else { return false }
@@ -483,7 +405,7 @@ enum SpeakerAssignmentMapper {
     }
 
     private static func speakerRuns(
-        for segment: TranscriptionSegment,
+        for segment: CaptionSegment,
         from timelineSegments: [SpeakerTimelineSegment]
     ) -> [SpeakerTimelineSegment]? {
         var timeline: [SpeakerTimelineSegment] = []
@@ -514,15 +436,15 @@ enum SpeakerAssignmentMapper {
     }
 
     private static func split(
-        _ segment: TranscriptionSegment,
-        words: [WordTiming],
+        _ segment: CaptionSegment,
+        words: [CaptionWord],
         wordEnds: [String.Index],
         at boundaries: [Int]
-    ) -> [TranscriptionSegment] {
+    ) -> [CaptionSegment] {
         let tokenCount = words.reduce(0) { $0 + $1.tokens.count }
         let hasAlignedTokenLogProbs = segment.tokenLogProbs.count == tokenCount &&
             segment.tokens.elementsEqual(words.lazy.flatMap(\.tokens))
-        var parts: [TranscriptionSegment] = []
+        var parts: [CaptionSegment] = []
         parts.reserveCapacity(boundaries.count + 1)
         var lowerBound = 0
         var textStart = segment.text.startIndex
@@ -538,7 +460,7 @@ enum SpeakerAssignmentMapper {
             part.text = String(segment.text[textStart ..< textEnd])
             part.words = partWords
             part.tokens = partWords.flatMap(\.tokens)
-            // Whole-cue decoder tokens can include timestamps absent from WordTiming.
+            // Whole-cue decoder tokens can include timestamps absent from CaptionWord.
             // Keep token log probabilities only when their positional alignment is established.
             part.tokenLogProbs = hasAlignedTokenLogProbs ?
                 Array(segment.tokenLogProbs[tokenOffset ..< tokenOffset + part.tokens.count]) : []

@@ -23,7 +23,6 @@
 
 import CoreML
 import SwiftUI
-import WhisperKit
 
 struct ComputeUnitsView: View {
     @ObservedObject var viewModel: ContentViewModel

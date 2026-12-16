@@ -22,12 +22,14 @@
 //
 
 import AVFoundation
+import CaptionMateKit
 import Combine
 import CoreML
 import SwiftUI
-import WhisperKit
 
-extension ModelState {
+enum ModelLoadState: Sendable {
+    case unloading, unloaded, loading, loaded, prewarming, prewarmed, downloading, downloaded
+
     var captionMateLocalizedKey: LocalizedStringKey {
         switch self {
         case .unloaded:
@@ -44,8 +46,8 @@ extension ModelState {
             return "Downloading"
         case .downloaded:
             return "Downloaded"
-        default:
-            return LocalizedStringKey(description)
+        case .prewarmed:
+            return "Specialized"
         }
     }
 }
@@ -66,7 +68,7 @@ struct TranscriptionState {
     var currentEncodingLoops: Int = 0
     var currentDecodingLoops: Int = 0
     var lastConfirmedSegmentEndSeconds: Float = 0
-    var confirmedSegments: [TranscriptionSegment] = []
+    var confirmedSegments: [CaptionSegment] = []
     var speakerAssignments: [SpeakerSegmentAssignment?] = []
     var speakerNames: [Int: String] = [:]
     var speakerDiarization = SpeakerDiarizationState()
@@ -333,7 +335,7 @@ enum SubtitleQualityChecker {
     static let maxCharactersPerSecond: Float = 17.0
 
     // Preserve editor indices. Only allocate an index map when the document is out of time order.
-    static func chronologicalSuccessors(_ segments: [TranscriptionSegment]) -> [Int]? {
+    static func chronologicalSuccessors(_ segments: [CaptionSegment]) -> [Int]? {
         guard segments.indices.dropFirst().contains(where: {
             segments[$0].start < segments[$0 - 1].start
         }) else { return nil }
@@ -344,7 +346,7 @@ enum SubtitleQualityChecker {
         return next
     }
 
-    static func check(segments: [TranscriptionSegment]) -> [SubtitleQualityIssue] {
+    static func check(segments: [CaptionSegment]) -> [SubtitleQualityIssue] {
         var issues: [SubtitleQualityIssue] = []
         let successors = chronologicalSuccessors(segments)
 
@@ -485,12 +487,12 @@ enum ModelSizeSource: String, Equatable {
 class ModelManagementState: ObservableObject {
     @Published var modelStorage: String = "huggingface/models/argmaxinc/whisperkit-coreml"
     @Published var appStartTime: Date = .init()
-    @Published var modelState: ModelState = .unloaded
+    @Published var modelState: ModelLoadState = .unloaded
     @Published var localModels: [String] = []
     @Published var localModelPath: String = ""
     @Published var availableModels: [String] = []
     @Published var availableLanguages: [String] = []
-    @Published var disabledModels: [String] = WhisperKit.recommendedModels().disabled
+    @Published var disabledModels: [String] = []
     @Published var catalogLoadState: ModelCatalogLoadState = .idle
     @Published var isRemoteModelSizeLoading: Bool = false
 
@@ -528,7 +530,7 @@ class ModelManagementState: ObservableObject {
     }
 
     // 화자분리 모델 상태
-    @Published var speakerDiarizationModelState: ModelState = .unloaded
+    @Published var speakerDiarizationModelState: ModelLoadState = .unloaded
     @Published var speakerDiarizationModelPath: String = ""
     @Published var speakerDiarizationModelSize: Int64 = SpeakerDiarizationModelStore.estimatedDownloadSize
     @Published var speakerDiarizationModelProgress: Float?

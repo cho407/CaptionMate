@@ -22,7 +22,6 @@
 //
 
 import SwiftUI
-import WhisperKit
 
 struct ModelManagerView: View {
     @ObservedObject var viewModel: ContentViewModel

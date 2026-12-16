@@ -21,8 +21,8 @@
 //  Created by 조형구 on 3/28/25.
 //
 
+import CaptionMateKit
 import Foundation
-import WhisperKit
 
 // MARK: - ExportService
 
@@ -54,10 +54,9 @@ struct ExportService {
 
     // Keep synchronous writers and recovery encoding off the main actor.
     static func exportTranscriptionResult(
-        result: TranscriptionResult, to url: URL, options: SubtitleExportOptions
+        result: Transcript, to url: URL, options: SubtitleExportOptions
     ) async -> ExportOutcome {
-        guard !Task.isCancelled else { return .cancelled }
-        return write(result, to: url, fileType: options.format, frameRate: options.frameRate)
+        write(result, to: url, fileType: options.format, frameRate: options.frameRate)
     }
 
     static func writeRecovery(_ sidecar: CaptionMateSidecar, nextTo url: URL) async throws -> URL {
@@ -70,8 +69,9 @@ struct ExportService {
     }
 
     static func write(
-        _ result: TranscriptionResult, to saveURL: URL, fileType: SubtitleFileType, frameRate: Double
+        _ result: Transcript, to saveURL: URL, fileType: SubtitleFileType, frameRate: Double
     ) -> ExportOutcome {
+        guard !Task.isCancelled else { return .cancelled }
         do {
             try validateDestination(saveURL, format: fileType)
         } catch {
@@ -102,6 +102,8 @@ struct ExportService {
         switch writer.write(result: result, to: baseFileName, options: nil) {
         case let .success(path):
             return .success(path: path)
+        case .failure(is CancellationError):
+            return .cancelled
         case let .failure(error):
             return .failure(error)
         }

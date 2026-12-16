@@ -15,15 +15,15 @@
 //
 
 @testable import CaptionMate
+import CaptionMateKit
 import Foundation
 import Testing
-import WhisperKit
 
 @Suite(.serialized)
 @MainActor
 struct QuickFixTests {
     private func editor(
-        _ segments: [TranscriptionSegment],
+        _ segments: [CaptionSegment],
         speakers: [Int?] = [],
         filter: SubtitleIssueFilter = .all
     ) -> ContentViewModel {
@@ -38,19 +38,19 @@ struct QuickFixTests {
         return model
     }
 
-    private func word(_ text: String, _ start: Float, _ end: Float) -> WordTiming {
-        WordTiming(word: text, tokens: [1], start: start, end: end, probability: 1)
+    private func word(_ text: String, _ start: Float, _ end: Float) -> CaptionWord {
+        CaptionWord(word: text, tokens: [1], start: start, end: end, probability: 1)
     }
 
     @Test("Preview uses original cue numbers and preserves hidden cues after removal and split")
     func scopedPreviewAndUndo() throws {
         let words = [word("안녕", 2, 3), word("세계", 4, 5)]
         let original = [
-            TranscriptionSegment(id: 11, start: 0, end: 1, text: " \n"),
-            TranscriptionSegment(id: 12, start: 1, end: 1, text: " Hidden error "),
-            TranscriptionSegment(id: 13, start: 2, end: 6, text: "안녕세계", words: words),
-            TranscriptionSegment(id: 14, start: 6, end: 10, text: String(repeating: "가", count: 48)),
-            TranscriptionSegment(id: 15, start: 10, end: 20, text: " Hidden note "),
+            CaptionSegment(id: 11, start: 0, end: 1, text: " \n"),
+            CaptionSegment(id: 12, start: 1, end: 1, text: " Hidden error "),
+            CaptionSegment(id: 13, start: 2, end: 6, text: "안녕세계", words: words),
+            CaptionSegment(id: 14, start: 6, end: 10, text: String(repeating: "가", count: 48)),
+            CaptionSegment(id: 15, start: 10, end: 20, text: " Hidden note "),
         ]
         let model = editor(original, speakers: [3, 2, nil, 4, 5], filter: .warnings)
         model.uiState.focusedSubtitleSegmentIndex = 2
@@ -105,9 +105,9 @@ struct QuickFixTests {
     @Test("Current filter cannot apply a hidden fix on the same cue or to an adjacent cue")
     func currentFilterRestrictsFixKinds() {
         let original = [
-            TranscriptionSegment(start: 0, end: 3, text: "First"),
-            TranscriptionSegment(start: 2, end: 1, text: ""),
-            TranscriptionSegment(start: 2.5, end: 4, text: " Other "),
+            CaptionSegment(start: 0, end: 3, text: "First"),
+            CaptionSegment(start: 2, end: 1, text: ""),
+            CaptionSegment(start: 2.5, end: 4, text: " Other "),
         ]
         let model = editor(original, filter: .errors)
         let plan = model.previewSubtitleQuickFixes(scope: .currentFilter)
@@ -129,8 +129,8 @@ struct QuickFixTests {
     @Test("An unassigned-speaker filter never guesses labels or runs hidden readability fixes")
     func speakerOnlyScopeIsReadOnly() {
         let segments = [
-            TranscriptionSegment(start: 0, end: 10, text: " Long enough to split "),
-            TranscriptionSegment(start: 10, end: 11, text: ""),
+            CaptionSegment(start: 0, end: 10, text: " Long enough to split "),
+            CaptionSegment(start: 10, end: 11, text: ""),
         ]
         let model = editor(segments, speakers: [nil, 1], filter: .unassignedSpeakers)
         let manager = UndoManager()
@@ -149,7 +149,7 @@ struct QuickFixTests {
 
     @Test("A stale or already consumed preview cannot overwrite a newer document, scope or assignment")
     func stalePreviewIsRejected() {
-        let original = [TranscriptionSegment(start: 0, end: 0, text: "Keep")]
+        let original = [CaptionSegment(start: 0, end: 0, text: "Keep")]
         let model = editor(original, speakers: [1], filter: .errors)
         let manager = UndoManager()
         model.subtitleUndoManager = manager
@@ -185,10 +185,10 @@ struct QuickFixTests {
         let clipped = [word("Next", 2.4, 3), word("cue", 3.5, 4.5)]
         let aligned = [word("你好", 5, 7), word("世界", 8, 10)]
         let original = [
-            TranscriptionSegment(start: 0, end: 3, text: " First ", words: kept),
-            TranscriptionSegment(start: 2, end: 5, text: "Next cue", words: clipped),
-            TranscriptionSegment(start: 4, end: 12, text: "你好世界", words: aligned),
-            TranscriptionSegment(start: 12, end: 13, text: " ", words: [word("stale", 12, 13)]),
+            CaptionSegment(start: 0, end: 3, text: " First ", words: kept),
+            CaptionSegment(start: 2, end: 5, text: "Next cue", words: clipped),
+            CaptionSegment(start: 4, end: 12, text: "你好世界", words: aligned),
+            CaptionSegment(start: 12, end: 13, text: " ", words: [word("stale", 12, 13)]),
         ]
         let model = editor(original, speakers: [0, 1, nil, 3])
         let plan = model.previewSubtitleQuickFixes(scope: .all)
@@ -209,7 +209,7 @@ struct QuickFixTests {
 
     @Test("An unsplittable aligned word is not destroyed to fix a long duration")
     func preservesSingleWord() {
-        let cue = TranscriptionSegment(start: 0, end: 9, text: "Solo", words: [word("Solo", 1, 8)])
+        let cue = CaptionSegment(start: 0, end: 9, text: "Solo", words: [word("Solo", 1, 8)])
         let model = editor([cue])
         #expect(model.previewSubtitleQuickFixes(scope: .all).changes.isEmpty)
         #expect(model.transcriptionState.confirmedSegments == [cue])
@@ -218,9 +218,9 @@ struct QuickFixTests {
     @Test("Focus follows surviving cues, either side of a merge and the next cue after deletion")
     func structuralFocus() {
         let segments = [
-            TranscriptionSegment(start: 0, end: 2, text: "Alpha beta"),
-            TranscriptionSegment(start: 2, end: 4, text: "Target"),
-            TranscriptionSegment(start: 4, end: 6, text: "Target two"),
+            CaptionSegment(start: 0, end: 2, text: "Alpha beta"),
+            CaptionSegment(start: 2, end: 4, text: "Target"),
+            CaptionSegment(start: 4, end: 6, text: "Target two"),
         ]
         let model = editor(segments, speakers: [2, nil, 5])
         model.uiState.focusedSubtitleSegmentIndex = 1
@@ -248,8 +248,8 @@ struct QuickFixTests {
     @Test("Stale focus never forms an invalid search range or returns through Undo", arguments: [Int.min, -1, 2, Int.max])
     func staleSearchAndReplace(index: Int) {
         let model = editor([
-            TranscriptionSegment(start: 0, end: 2, text: "café"),
-            TranscriptionSegment(start: 2, end: 4, text: "CAFÉ"),
+            CaptionSegment(start: 0, end: 2, text: "café"),
+            CaptionSegment(start: 2, end: 4, text: "CAFÉ"),
         ])
         model.uiState.subtitleSearchText = "cafe"
         model.uiState.subtitleReplaceText = "Found"
@@ -274,8 +274,8 @@ struct QuickFixTests {
     @Test("Deleting the selected last cue or removing every cue leaves search and replace safe")
     func endOfDocumentFocus() {
         let model = editor([
-            TranscriptionSegment(start: 0, end: 1, text: ""),
-            TranscriptionSegment(start: 1, end: 2, text: ""),
+            CaptionSegment(start: 0, end: 1, text: ""),
+            CaptionSegment(start: 1, end: 2, text: ""),
         ])
         model.uiState.focusedSubtitleSegmentIndex = 1
         model.deleteTranscriptionSegment(at: 1)
@@ -294,8 +294,8 @@ struct QuickFixTests {
     func manualAlignmentAndSpeakerFocus() {
         let words = [word("First", 0.2, 1.5), word(" second", 2.5, 3.5)]
         let model = editor([
-            TranscriptionSegment(start: 0, end: 4, text: "First second", words: words),
-            TranscriptionSegment(start: 5, end: 7, text: "Keep focus"),
+            CaptionSegment(start: 0, end: 4, text: "First second", words: words),
+            CaptionSegment(start: 5, end: 7, text: "Keep focus"),
         ])
         model.uiState.focusedSubtitleSegmentIndex = 1
         model.setTranscriptionSegmentEnd(at: 0, to: 4.5)

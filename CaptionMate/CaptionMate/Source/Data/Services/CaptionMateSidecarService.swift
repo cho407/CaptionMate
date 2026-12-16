@@ -15,7 +15,7 @@
 //
 
 import Foundation
-import WhisperKit
+import CaptionMateKit
 
 struct CaptionMateSidecar: Codable, Equatable, Sendable {
     // Additive optional metadata stays on v2 so older readers can still restore the subtitles.
@@ -34,7 +34,7 @@ struct CaptionMateSidecar: Codable, Equatable, Sendable {
         let end: Float
         let text: String
         let speakerID: Int?
-        var words: [WordTiming]? = nil
+        var words: [CaptionWord]? = nil
     }
 
     struct ExportSettings: Codable, Equatable, Sendable {
@@ -128,7 +128,7 @@ enum CaptionMateSidecarService {
 }
 
 extension CaptionMateSidecar.Segment {
-    init(_ cue: TranscriptionSegment, at index: Int, assignments: [SpeakerSegmentAssignment?]) {
+    init(_ cue: CaptionSegment, at index: Int, assignments: [SpeakerSegmentAssignment?]) {
         self.init(start: cue.start, end: cue.end, text: cue.text,
                   speakerID: assignments.indices.contains(index) ? assignments[index]?.speakerID : nil,
                   words: cue.words)
@@ -137,7 +137,7 @@ extension CaptionMateSidecar.Segment {
 
 extension CaptionMateSidecar {
     init(
-        result: TranscriptionResult,
+        result: Transcript,
         audioFileName: String,
         speakerAssignments: [SpeakerSegmentAssignment?],
         speakerNames: [Int: String],
@@ -154,7 +154,7 @@ extension CaptionMateSidecar {
     }
 
     init(
-        segments: [TranscriptionSegment], language: String, audioFileName: String,
+        segments: [CaptionSegment], language: String, audioFileName: String,
         speakerAssignments: [SpeakerSegmentAssignment?], speakerNames: [Int: String],
         selectedExportPreset: SubtitleExportPreset, frameRate: Double, includeSpeakerLabelsInExport: Bool,
         speakerDiarizationSpeakerCount: Int, speakerAnalysis: SpeakerAnalysisRecord?

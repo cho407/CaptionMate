@@ -15,17 +15,17 @@
 //
 
 @testable import CaptionMate
+import CaptionMateKit
 import Testing
-import WhisperKit
 
 struct SpeakerAccuracyTests {
-    private func word(_ text: String, _ start: Float, _ end: Float) -> WordTiming {
-        WordTiming(word: text, tokens: [1], start: start, end: end, probability: 1)
+    private func word(_ text: String, _ start: Float, _ end: Float) -> CaptionWord {
+        CaptionWord(word: text, tokens: [1], start: start, end: end, probability: 1)
     }
 
     @Test("Aligned words outweigh a longer pause without hiding the other voice from review")
     func activityInPauses() {
-        let cue = TranscriptionSegment(
+        let cue = CaptionSegment(
             start: 0, end: 6, text: "안녕\n세계!",
             words: [word(" 안녕", 0.5, 1), word(" 세계!", 5, 5.5)]
         )
@@ -41,8 +41,8 @@ struct SpeakerAccuracyTests {
 
     @Test("Single words need their own acoustic evidence, not activity in the cue's padding")
     func singleWordEvidence() {
-        let first = TranscriptionSegment(start: 0, end: 4, text: "Yes", words: [word("Yes", 3, 3.5)])
-        let next = TranscriptionSegment(start: 4, end: 9, text: "No", words: [word("No", 5, 5.5)])
+        let first = CaptionSegment(start: 0, end: 4, text: "Yes", words: [word("Yes", 3, 3.5)])
+        let next = CaptionSegment(start: 4, end: 9, text: "No", words: [word("No", 5, 5.5)])
         let assignments = SpeakerAssignmentMapper.assignments(for: [next, first], from: [
             .init(speakerID: 1, start: 0, end: 3),
             .init(speakerID: 8, start: 3, end: 5),
@@ -53,13 +53,13 @@ struct SpeakerAccuracyTests {
 
     @Test("Stale or invalid words fall back to whole-cue acoustic overlap")
     func unusableWordEvidence() {
-        let invalid: [[WordTiming]] = [
+        let invalid: [[CaptionWord]] = [
             [word("old", 0, 1)],
             [word("a", 0, 0.75), word("b", 0.5, 1)],
             [word("a", 0, 1), word("b", 1, .nan)],
             [word("a", 0, 0.5), word("b", 0.5, 0.5)],
         ]
-        let cues = invalid.map { TranscriptionSegment(start: 0, end: 4, text: "a b", words: $0) }
+        let cues = invalid.map { CaptionSegment(start: 0, end: 4, text: "a b", words: $0) }
         let assignments = SpeakerAssignmentMapper.assignments(for: cues, from: [
             .init(speakerID: 0, start: 0, end: 1),
             .init(speakerID: 1, start: 1, end: 4),
@@ -69,8 +69,8 @@ struct SpeakerAccuracyTests {
 
     @Test("A short reply can match its own turn during a longer one, but a fleeting overlap cannot win")
     func simultaneousSpeech() {
-        let reply = TranscriptionSegment(start: 3, end: 4, text: "Yes", words: [word("Yes", 3, 4)])
-        let other = TranscriptionSegment(start: 6, end: 7, text: "longer turn")
+        let reply = CaptionSegment(start: 3, end: 4, text: "Yes", words: [word("Yes", 3, 4)])
+        let other = CaptionSegment(start: 6, end: 7, text: "longer turn")
         let timeline: [SpeakerTimelineSegment] = [
             .init(speakerID: 4, start: 0, end: 10),
             .init(speakerID: 7, start: 3, end: 3.75),
@@ -84,8 +84,8 @@ struct SpeakerAccuracyTests {
     @Test("Rounding and surrounding activity cannot resolve equal speech coverage")
     func ambiguousSpeech() {
         let cues = [
-            TranscriptionSegment(start: 1.2, end: 1.6, text: "equal halves"),
-            TranscriptionSegment(start: 2, end: 5, text: "Yes", words: [word("Yes", 3, 4)]),
+            CaptionSegment(start: 1.2, end: 1.6, text: "equal halves"),
+            CaptionSegment(start: 2, end: 5, text: "Yes", words: [word("Yes", 3, 4)]),
         ]
         let assignments = SpeakerAssignmentMapper.assignments(for: cues, from: [
             .init(speakerID: 1, start: 1.2, end: 1.4),
@@ -99,9 +99,9 @@ struct SpeakerAccuracyTests {
     @Test("Repeated activity cannot manufacture a majority or break an ambiguous tie")
     func duplicateAndTiedEvidence() {
         let cues = [
-            TranscriptionSegment(start: 0, end: 2, text: "two equal turns"),
-            TranscriptionSegment(start: 2, end: 4, text: "simultaneous"),
-            TranscriptionSegment(start: 4, end: 6, text: "one clear voice"),
+            CaptionSegment(start: 0, end: 2, text: "two equal turns"),
+            CaptionSegment(start: 2, end: 4, text: "simultaneous"),
+            CaptionSegment(start: 4, end: 6, text: "one clear voice"),
         ]
         let timeline: [SpeakerTimelineSegment] = [
             .init(speakerID: 8, start: 0, end: 1),

@@ -15,11 +15,11 @@
 //
 
 import Foundation
-import WhisperKit
+import CaptionMateKit
 
 /// Import only editable cue text and times. WebVTT styling and positioning are not document fields.
 enum SubtitleImport {
-    static func read(_ url: URL) throws -> [TranscriptionSegment] {
+    static func read(_ url: URL) throws -> [CaptionSegment] {
         let scoped = url.startAccessingSecurityScopedResource()
         defer { if scoped { url.stopAccessingSecurityScopedResource() } }
         let file = try FileHandle(forReadingFrom: url)
@@ -30,7 +30,7 @@ enum SubtitleImport {
         return try parse(text, webVTT: url.pathExtension.lowercased() == "vtt")
     }
 
-    static func parse(_ text: String, webVTT: Bool) throws -> [TranscriptionSegment] {
+    static func parse(_ text: String, webVTT: Bool) throws -> [CaptionSegment] {
         let invalid = CocoaError(.fileReadCorruptFile)
         var lines = text.drop(while: { $0 == "\u{FEFF}" })
             .split(omittingEmptySubsequences: false, whereSeparator: \.isNewline)[...]
@@ -40,7 +40,7 @@ enum SubtitleImport {
                 guard !line.contains("-->") else { throw invalid }
             }
         }
-        var cues: [TranscriptionSegment] = []
+        var cues: [CaptionSegment] = []
         while !lines.isEmpty {
             try Task.checkCancellation()
             guard let first = lines.popFirst(), !first.allSatisfy(\.isWhitespace) else { continue }
@@ -66,7 +66,7 @@ enum SubtitleImport {
                 body.append(line)
             }
             guard !body.isEmpty else { throw invalid }
-            cues.append(TranscriptionSegment(id: cues.count, start: start, end: end, text: body.joined(separator: "\n")))
+            cues.append(CaptionSegment(id: cues.count, start: start, end: end, text: body.joined(separator: "\n")))
         }
         guard !cues.isEmpty else { throw invalid }
         return cues

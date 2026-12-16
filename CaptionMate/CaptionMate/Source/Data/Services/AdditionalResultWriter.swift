@@ -21,10 +21,27 @@
 //  Created by 조형구 on 4/1/25.
 //
 
+import CaptionMateKit
 import Foundation
 
-import WhisperKit
-// TODO: - ASS, SCC, XML파일 형식에대한 로직 검증이 덜됨. 복잡성 증가하기때문에 지원보류
+public protocol ResultWriting {
+    var outputDir: String { get }
+    func write(result: Transcript, to file: String, options: [String: Any]?) -> Result<String, Error>
+}
+
+public extension ResultWriting {
+    /// Preview and export truncate the fractional Float, not the total number of milliseconds.
+    func formatTime(seconds: Float, alwaysIncludeHours: Bool, decimalMarker: String) -> String {
+        let hours = Int(seconds / 3600)
+        let minutes = Int(seconds.truncatingRemainder(dividingBy: 3600) / 60)
+        let wholeSeconds = Int(seconds.truncatingRemainder(dividingBy: 60))
+        let milliseconds = Int((seconds - floor(seconds)) * 1000)
+        if alwaysIncludeHours || hours > 0 {
+            return String(format: "%02d:%02d:%02d%@%03d", hours, minutes, wholeSeconds, decimalMarker, milliseconds)
+        }
+        return String(format: "%02d:%02d%@%03d", minutes, wholeSeconds, decimalMarker, milliseconds)
+    }
+}
 
 enum AdditionalResultWriterError: LocalizedError, Equatable {
     case unsafeOutputFileName(String)
@@ -71,7 +88,96 @@ private func validatedExportOutputURL(
     return reportURL
 }
 
-private func readableTranscriptLines(for result: TranscriptionResult) -> [String] {
+private extension ResultWriting {
+    func writeOutput(
+        to file: String, fileExtension: String, _ write: (URL) throws -> Void
+    ) -> Result<String, Error> {
+        Result {
+            try Task.checkCancellation()
+            let url = try validatedExportOutputURL(outputDir: outputDir, file: file, fileExtension: fileExtension)
+            try write(url)
+            return url.absoluteString
+        }
+    }
+
+    func writeSubtitles(_ result: Transcript, to file: String, webVTT: Bool) -> Result<String, Error> {
+        writeOutput(to: file, fileExtension: webVTT ? "vtt" : "srt") { url in
+            let marker = webVTT ? "." : ","
+            var content = webVTT ? "WEBVTT\n\n" : ""
+            var index = 1
+
+            func appendCue(start: Float, end: Float, text: String) throws {
+                try Task.checkCancellation()
+                if !webVTT {
+                    content += "\(index)\n"
+                    index += 1
+                }
+                let from = formatTime(seconds: start, alwaysIncludeHours: !webVTT, decimalMarker: marker)
+                let to = formatTime(seconds: end, alwaysIncludeHours: !webVTT, decimalMarker: marker)
+                content += "\(from) --> \(to)\n\(text)\n\n"
+            }
+
+            // The export plan has already applied layout, labels and word fallback. Preserve its order and text.
+            for segment in result.segments {
+                if let words = segment.words, !words.isEmpty {
+                    for word in words {
+                        try appendCue(start: word.start, end: word.end, text: word.word)
+                    }
+                } else {
+                    try appendCue(start: segment.start, end: segment.end, text: segment.text)
+                }
+            }
+            try Task.checkCancellation()
+            try content.write(to: url, atomically: true, encoding: .utf8)
+        }
+    }
+}
+
+// MARK: - Subtitle and JSON writers
+
+public struct WriteSRT: ResultWriting {
+    public let outputDir: String
+
+    public init(outputDir: String) {
+        self.outputDir = outputDir
+    }
+
+    public func write(result: Transcript, to file: String, options: [String: Any]? = nil) -> Result<String, Error> {
+        writeSubtitles(result, to: file, webVTT: false)
+    }
+}
+
+public struct WriteVTT: ResultWriting {
+    public let outputDir: String
+
+    public init(outputDir: String) {
+        self.outputDir = outputDir
+    }
+
+    public func write(result: Transcript, to file: String, options: [String: Any]? = nil) -> Result<String, Error> {
+        writeSubtitles(result, to: file, webVTT: true)
+    }
+}
+
+public struct WriteJSON: ResultWriting {
+    public let outputDir: String
+
+    public init(outputDir: String) {
+        self.outputDir = outputDir
+    }
+
+    public func write(result: Transcript, to file: String, options: [String: Any]? = nil) -> Result<String, Error> {
+        writeOutput(to: file, fileExtension: "json") { url in
+            let encoder = JSONEncoder()
+            encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+            let data = try encoder.encode(result)
+            try Task.checkCancellation()
+            try data.write(to: url, options: .atomic)
+        }
+    }
+}
+
+private func readableTranscriptLines(for result: Transcript) -> [String] {
     var lines = ["CaptionMate Transcript", ""]
     let segments = result.segments
         .filter { !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
@@ -107,46 +213,6 @@ private func escapedHTML(_ text: String) -> String {
         .replacingOccurrences(of: ">", with: "&gt;")
 }
 
-/// 주어진 초를 프레임 레이트를 반영한 타임코드 (HH:MM:SS:FF) 문자열로 변환 (FCPXML, SCC 등에서 사용)
-func timecodeString(from seconds: Float, frameRate: Double) -> String {
-    let sec = Double(seconds)
-    // 초 * frameRate를 계산하고 floor 함수를 이용해 내림 처리함.
-    let totalFrames = Int(floor(sec * frameRate))
-    let framesPerHour = Int(frameRate * 3600)
-    let framesPerMinute = Int(frameRate * 60)
-
-    let hours = totalFrames / framesPerHour
-    let remainderAfterHours = totalFrames % framesPerHour
-    let minutes = remainderAfterHours / framesPerMinute
-    let remainderAfterMinutes = remainderAfterHours % framesPerMinute
-    let secondsValue = remainderAfterMinutes / Int(frameRate)
-    let frames = remainderAfterMinutes % Int(frameRate)
-
-    return String(format: "%02d:%02d:%02d:%02d", hours, minutes, secondsValue, frames)
-}
-
-///// ASS 포맷용 타임코드 문자열 (H:MM:SS.cs)
-// func assTimecodeString(from seconds: Float) -> String {
-//    let sec = Double(seconds)
-//    // 초를 센티초로 변환하고 내림 처리
-//    let totalCs = Int(floor(sec * 100.0))
-//    let hours = totalCs / 360000
-//    let minutes = (totalCs % 360000) / 6000
-//    let secondsValue = (totalCs % 6000) / 100
-//    let centiseconds = totalCs % 100
-//    return String(format: "%d:%02d:%02d.%02d", hours, minutes, secondsValue, centiseconds)
-// }
-//
-///// XML용 타임스탬프 문자열 (HH:MM:SS.mmm)
-// func xmlTimeString(from seconds: Float) -> String {
-//    let sec = Double(seconds)
-//    let hrs = Int(floor(sec / 3600))
-//    let mins = Int(floor((sec.truncatingRemainder(dividingBy: 3600)) / 60))
-//    let secs = sec.truncatingRemainder(dividingBy: 60)
-//    // 소수점 3자리(밀리초)까지 표현. (오차를 줄이기 위해 floor 대신 truncatingRemainder 사용)
-//    return String(format: "%02d:%02d:%06.3f", hrs, mins, secs)
-// }
-
 // MARK: - WritePlainText
 
 open class WritePlainText: ResultWriting {
@@ -156,20 +222,12 @@ open class WritePlainText: ResultWriting {
         self.outputDir = outputDir
     }
 
-    public func write(result: TranscriptionResult, to file: String,
+    public func write(result: Transcript, to file: String,
                       options: [String: Any]? = nil) -> Result<String, Error> {
         let textContent = readableTranscriptLines(for: result).joined(separator: "\n")
 
-        do {
-            let reportURL = try validatedExportOutputURL(
-                outputDir: outputDir,
-                file: file,
-                fileExtension: "txt"
-            )
-            try textContent.write(to: reportURL, atomically: true, encoding: .utf8)
-            return .success(reportURL.absoluteString)
-        } catch {
-            return .failure(error)
+        return writeOutput(to: file, fileExtension: "txt") { url in
+            try textContent.write(to: url, atomically: true, encoding: .utf8)
         }
     }
 }
@@ -183,7 +241,7 @@ open class WriteDOC: ResultWriting {
         self.outputDir = outputDir
     }
 
-    public func write(result: TranscriptionResult, to file: String,
+    public func write(result: Transcript, to file: String,
                       options: [String: Any]? = nil) -> Result<String, Error> {
         let body = readableTranscriptLines(for: result)
             .map { escapedHTML($0).replacingOccurrences(of: "\n", with: "<br/>") }
@@ -210,16 +268,8 @@ open class WriteDOC: ResultWriting {
         </html>
         """
 
-        do {
-            let reportURL = try validatedExportOutputURL(
-                outputDir: outputDir,
-                file: file,
-                fileExtension: "doc"
-            )
-            try document.write(to: reportURL, atomically: true, encoding: .utf8)
-            return .success(reportURL.absoluteString)
-        } catch {
-            return .failure(error)
+        return writeOutput(to: file, fileExtension: "doc") { url in
+            try document.write(to: url, atomically: true, encoding: .utf8)
         }
     }
 }
@@ -302,11 +352,7 @@ open class WriteFCPXML: ResultWriting {
         }
     }
 
-    private func outputURL(for file: String) throws -> URL {
-        try validatedExportOutputURL(outputDir: outputDir, file: file, fileExtension: "fcpxml")
-    }
-
-    public func write(result: TranscriptionResult, to file: String,
+    public func write(result: Transcript, to file: String,
                       options: [String: Any]? = nil) -> Result<String, Error> {
         do {
             try validatedFrameRate()
@@ -440,288 +486,8 @@ open class WriteFCPXML: ResultWriting {
         </fcpxml>
         """
 
-        do {
-            let reportURL = try outputURL(for: file)
-            try xmlContent.write(to: reportURL, atomically: true, encoding: .utf8)
-            return .success(reportURL.absoluteString)
-        } catch {
-            return .failure(error)
+        return writeOutput(to: file, fileExtension: "fcpxml") { url in
+            try xmlContent.write(to: url, atomically: true, encoding: .utf8)
         }
     }
 }
-
-//// MARK: - WriteASS
-//
-// open class WriteASS: ResultWriting {
-//    public let outputDir: String
-//    public let frameRate: Double
-//
-//    public init(outputDir: String, frameRate: Double) {
-//        self.outputDir = outputDir
-//        self.frameRate = frameRate
-//    }
-//
-//    public func write(result: TranscriptionResult, to file: String, options: [String: Any]? = nil)
-//    -> Result<String, Error> {
-//        // 프레임 레이트에 따른 Timer 조정 (기본 30fps 대비 비율 적용)
-//        let adjustedTimer = 100.0 * (frameRate / 30.0)
-//
-//        var assContent = """
-//        [Script Info]
-//        Title: \(file)
-//        ScriptType: v4.00+
-//        Collisions: Normal
-//        PlayResX: 1920
-//        PlayResY: 1080
-//        Timer: \(String(format: "%.4f", adjustedTimer))
-//
-//        [V4+ Styles]
-//        Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
-//        Style: Default,Arial,24,&H00FFFFFF,&H000000FF,&H00000000,&H64000000,0,0,0,0,100,100,0,0,1,2,0,2,10,10,10,1
-//
-//        [Events]
-//        Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
-//        """
-//
-//        // 내용 있는 세그먼트만 필터링하고 시작 시간 기준으로 정렬
-//        let validSegments = result.segments.filter { !$0.text.isEmpty }
-//        let sortedSegments = validSegments.sorted(by: { $0.start < $1.start })
-//
-//        for segment in sortedSegments {
-//            // 너무 짧은 세그먼트는 건너뜀 (0.1초 미만)
-//            let segmentDuration = segment.end - segment.start
-//            if segmentDuration < 0.1 {
-//                continue
-//            }
-//
-//            let startTime = assTimecodeString(from: segment.start)
-//            let endTime = assTimecodeString(from: segment.end)
-//
-//            if let wordTimings = segment.words, !wordTimings.isEmpty {
-//                // 유효한 단어만 필터링하고 시작 시간순으로 정렬
-//                let validWords = wordTimings.filter { !$0.word.isEmpty }
-//
-//                if validWords.isEmpty {
-//                    continue
-//                }
-//
-//                // 단어 시작 시간 기준으로 정렬
-//                let sortedWords = validWords.sorted { $0.start < $1.start }
-//
-//                for (index, wordTiming) in sortedWords.enumerated() {
-//                    // 너무 짧은 단어는 건너뜀 (0.01초 미만)
-//                    let duration = wordTiming.end - wordTiming.start
-//                    if duration < 0.01 {
-//                        continue
-//                    }
-//
-//                    // ASS 포맷에 맞게 이스케이프 처리
-//                    let escapedWord = wordTiming.word
-//                        .replacingOccurrences(of: "\\", with: "\\\\")
-//                        .replacingOccurrences(of: "{", with: "\\{")
-//                        .replacingOccurrences(of: "}", with: "\\}")
-//
-//                    // 첫 단어는 세그먼트 시작 시간 사용, 나머지는 원래 시간 사용
-//                    let wordStart = index == 0 ? segment.start : wordTiming.start
-//                    let wordEnd = index == 0 ? segment.start + duration : wordTiming.end
-//
-//                    let wordStartTime = assTimecodeString(from: wordStart)
-//                    let wordEndTime = assTimecodeString(from: wordEnd)
-//
-//                    assContent += "\nDialogue:
-//                    0,\(wordStartTime),\(wordEndTime),Default,,0,0,0,,\(escapedWord)"
-//                }
-//            } else {
-//                // 이스케이프 처리 (ASS 포맷은 특수 문자를 이스케이프해야 함)
-//                let escapedText = segment.text
-//                    .replacingOccurrences(of: "\\", with: "\\\\")
-//                    .replacingOccurrences(of: "{", with: "\\{")
-//                    .replacingOccurrences(of: "}", with: "\\}")
-//
-//                assContent += "\nDialogue:
-//                0,\(startTime),\(endTime),Default,,0,0,0,,\(escapedText)"
-//            }
-//        }
-//
-//        let reportURL = URL(fileURLWithPath: outputDir).appendingPathComponent("\(file).ass")
-//        do {
-//            try assContent.write(to: reportURL, atomically: true, encoding: String.Encoding.utf8)
-//            return .success(reportURL.absoluteString)
-//        } catch {
-//            return .failure(error)
-//        }
-//    }
-// }
-//
-//// MARK: - WriteSCC
-//
-// open class WriteSCC: ResultWriting {
-//    public let outputDir: String
-//    public let frameRate: Double
-//
-//    public init(outputDir: String, frameRate: Double) {
-//        self.outputDir = outputDir
-//        self.frameRate = frameRate
-//    }
-//
-//    public func write(result: TranscriptionResult, to file: String, options: [String: Any]? = nil)
-//    -> Result<String, Error> {
-//        var sccContent = "Scenarist_SCC V1.0\n\n"
-//
-//        // 내용 있는 세그먼트만 필터링하고 시작 시간 기준으로 정렬
-//        let validSegments = result.segments.filter { !$0.text.isEmpty }
-//        let sortedSegments = validSegments.sorted(by: { $0.start < $1.start })
-//
-//        for segment in sortedSegments {
-//            // 너무 짧은 세그먼트는 건너뜀 (0.1초 미만)
-//            let segmentDuration = segment.end - segment.start
-//            if segmentDuration < 0.1 {
-//                continue
-//            }
-//
-//            let startTC = timecodeString(from: segment.start, frameRate: frameRate)
-//            let endTC = timecodeString(from: segment.end, frameRate: frameRate)
-//
-//            if let wordTimings = segment.words, !wordTimings.isEmpty {
-//                // 유효한 단어만 필터링하고 시작 시간순으로 정렬
-//                let validWords = wordTimings.filter { !$0.word.isEmpty }
-//
-//                if validWords.isEmpty {
-//                    continue
-//                }
-//
-//                // 단어 시작 시간 기준으로 정렬
-//                let sortedWords = validWords.sorted { $0.start < $1.start }
-//
-//                for (index, wordTiming) in sortedWords.enumerated() {
-//                    // 너무 짧은 단어는 건너뜀 (0.01초 미만)
-//                    let duration = wordTiming.end - wordTiming.start
-//                    if duration < 0.01 {
-//                        continue
-//                    }
-//
-//                    // SCC 포맷에 맞게 특수문자 처리
-//                    let processedWord = wordTiming.word
-//                        .replacingOccurrences(of: "\n", with: " ")
-//                        .replacingOccurrences(of: "\"", with: "''")
-//
-//                    // 첫 단어는 세그먼트 시작 시간 사용, 나머지는 원래 시간 사용
-//                    let wordStart = index == 0 ? segment.start : wordTiming.start
-//                    let wordEnd = index == 0 ? segment.start + duration : wordTiming.end
-//
-//                    let wordStartTC = timecodeString(from: wordStart, frameRate: frameRate)
-//                    let wordEndTC = timecodeString(from: wordEnd, frameRate: frameRate)
-//
-//                    sccContent += "\(wordStartTC) --> \(wordEndTC)\n\(processedWord)\n\n"
-//                }
-//            } else {
-//                // SCC 포맷에 맞게 특수문자 처리
-//                let processedText = segment.text
-//                    .replacingOccurrences(of: "\n", with: " ")
-//                    .replacingOccurrences(of: "\"", with: "''")
-//
-//                sccContent += "\(startTC) --> \(endTC)\n\(processedText)\n\n"
-//            }
-//        }
-//
-//        let reportURL = URL(fileURLWithPath: outputDir).appendingPathComponent("\(file).scc")
-//        do {
-//            try sccContent.write(to: reportURL, atomically: true, encoding: String.Encoding.utf8)
-//            return .success(reportURL.absoluteString)
-//        } catch {
-//            return .failure(error)
-//        }
-//    }
-// }
-//
-//// MARK: - WriteXML
-//
-// open class WriteXML: ResultWriting {
-//    public let outputDir: String
-//
-//    public init(outputDir: String) {
-//        self.outputDir = outputDir
-//    }
-//
-//    public func write(result: TranscriptionResult, to file: String, options: [String: Any]? = nil)
-//    -> Result<String, Error> {
-//        var xmlContent = """
-//        <?xml version="1.0" encoding="UTF-8"?>
-//        <subtitles>
-//        """
-//
-//        // 내용 있는 세그먼트만 필터링하고 시작 시간 기준으로 정렬
-//        let validSegments = result.segments.filter { !$0.text.isEmpty }
-//        let sortedSegments = validSegments.sorted(by: { $0.start < $1.start })
-//
-//        for segment in sortedSegments {
-//            // 너무 짧은 세그먼트는 건너뜀 (0.1초 미만)
-//            let segmentDuration = segment.end - segment.start
-//            if segmentDuration < 0.1 {
-//                continue
-//            }
-//
-//            let startTime = xmlTimeString(from: segment.start)
-//            let endTime = xmlTimeString(from: segment.end)
-//
-//            if let wordTimings = segment.words, !wordTimings.isEmpty {
-//                // 유효한 단어만 필터링하고 시작 시간순으로 정렬
-//                let validWords = wordTimings.filter { !$0.word.isEmpty }
-//
-//                if validWords.isEmpty {
-//                    continue
-//                }
-//
-//                // 단어 시작 시간 기준으로 정렬
-//                let sortedWords = validWords.sorted { $0.start < $1.start }
-//
-//                for (index, wordTiming) in sortedWords.enumerated() {
-//                    // 너무 짧은 단어는 건너뜀 (0.01초 미만)
-//                    let duration = wordTiming.end - wordTiming.start
-//                    if duration < 0.01 {
-//                        continue
-//                    }
-//
-//                    // XML 특수문자 이스케이프 처리
-//                    let escapedWord = wordTiming.word
-//                        .replacingOccurrences(of: "&", with: "&amp;")
-//                        .replacingOccurrences(of: "<", with: "&lt;")
-//                        .replacingOccurrences(of: ">", with: "&gt;")
-//                        .replacingOccurrences(of: "\"", with: "&quot;")
-//                        .replacingOccurrences(of: "'", with: "&apos;")
-//
-//                    // 첫 단어는 세그먼트 시작 시간 사용, 나머지는 원래 시간 사용
-//                    let wordStart = index == 0 ? segment.start : wordTiming.start
-//                    let wordEnd = index == 0 ? segment.start + duration : wordTiming.end
-//
-//                    let wordStartTime = xmlTimeString(from: wordStart)
-//                    let wordEndTime = xmlTimeString(from: wordEnd)
-//
-//                    xmlContent += "\n    <subtitle start=\"\(wordStartTime)\"
-//                    end=\"\(wordEndTime)\">\(escapedWord)</subtitle>"
-//                }
-//            } else {
-//                // XML 특수문자 이스케이프 처리
-//                let escapedText = segment.text
-//                    .replacingOccurrences(of: "&", with: "&amp;")
-//                    .replacingOccurrences(of: "<", with: "&lt;")
-//                    .replacingOccurrences(of: ">", with: "&gt;")
-//                    .replacingOccurrences(of: "\"", with: "&quot;")
-//                    .replacingOccurrences(of: "'", with: "&apos;")
-//
-//                xmlContent += "\n    <subtitle start=\"\(startTime)\"
-//                end=\"\(endTime)\">\(escapedText)</subtitle>"
-//            }
-//        }
-//
-//        xmlContent += "\n</subtitles>"
-//
-//        let reportURL = URL(fileURLWithPath: outputDir).appendingPathComponent("\(file).xml")
-//        do {
-//            try xmlContent.write(to: reportURL, atomically: true, encoding: String.Encoding.utf8)
-//            return .success(reportURL.absoluteString)
-//        } catch {
-//            return .failure(error)
-//        }
-//    }
-// }

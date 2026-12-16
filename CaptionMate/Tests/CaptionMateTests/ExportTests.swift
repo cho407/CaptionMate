@@ -15,14 +15,14 @@
 //
 
 @testable import CaptionMate
+import CaptionMateKit
 import Foundation
 import Testing
 import UniformTypeIdentifiers
-import WhisperKit
 
 struct ExportTests {
     private func request(
-        _ segments: [TranscriptionSegment], format: SubtitleFileType = .srt,
+        _ segments: [CaptionSegment], format: SubtitleFileType = .srt,
         preset: SubtitleExportPreset = .general, words: Bool = false, speaker: String? = nil
     ) -> SubtitleExportRequest {
         SubtitleExportRequest(
@@ -34,22 +34,106 @@ struct ExportTests {
     }
 
     private func write(_ plan: SubtitleExportPlan, frameRate: Double) throws -> String {
-        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
-        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
-        defer { try? FileManager.default.removeItem(at: root) }
-        let format = plan.request.format
-        let file = root.appendingPathComponent("회의 100%20").appendingPathExtension(format.rawValue)
-        let result = TranscriptionResult(
+        let result = Transcript(
             text: plan.segments.map(\.text).joined(separator: " "), segments: plan.segments,
             language: "en", timings: .init()
         )
+        return try write(result, format: plan.request.format, frameRate: frameRate)
+    }
+
+    private func write(_ result: Transcript, format: SubtitleFileType, frameRate: Double = 30) throws -> String {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("회의 100%20.v2").appendingPathExtension(format.rawValue)
         switch ExportService.write(result, to: file, fileType: format, frameRate: frameRate) {
         case let .success(path):
+            #expect(path == file.absoluteString)
             #expect(ExportService.outputURL(for: path).path == file.path)
             return try String(contentsOf: file, encoding: .utf8)
         case let .failure(error): throw error
         case .cancelled: throw CancellationError()
         }
+    }
+
+    @Test("Subtitle files round-trip raw cue text and truncated word clocks across the hour",
+          arguments: [SubtitleFileType.srt, .vtt])
+    func roundTripSubtitles(format: SubtitleFileType) throws {
+        let line = "<i>A&B</i>\n두 번째 줄"
+        let segments = [
+            CaptionSegment(start: 1.002, end: 2.875, text: line, words: []),
+            CaptionSegment(start: 3599, end: 3601, text: "Two words", words: [
+                .init(word: " Two", tokens: [1], start: 3599.5, end: 3600.125, probability: 1),
+                .init(word: "words", tokens: [2], start: 3600.25, end: 3600.875, probability: 1),
+            ]),
+        ]
+        let result = Transcript(text: line + " Two words", segments: segments, language: "en", timings: .init())
+        let file = try write(result, format: format)
+        // Float(1.002) has a fractional part just below two milliseconds.
+        if format == .srt {
+            #expect(file == "1\n00:00:01,001 --> 00:00:02,875\n\(line)\n\n" +
+                "2\n00:59:59,500 --> 01:00:00,125\n Two\n\n" +
+                "3\n01:00:00,250 --> 01:00:00,875\nwords\n\n")
+        } else {
+            #expect(file == "WEBVTT\n\n00:01.001 --> 00:02.875\n\(line)\n\n" +
+                "59:59.500 --> 01:00:00.125\n Two\n\n" +
+                "01:00:00.250 --> 01:00:00.875\nwords\n\n")
+        }
+        let cues = try SubtitleImport.parse(file, webVTT: format == .vtt)
+        #expect(cues.map(\.text) == [line, " Two", "words"])
+        #expect(cues.map(\.start) == [1.001, 3599.5, 3600.25])
+        #expect(cues.map(\.end) == [2.875, 3600.125, 3600.875])
+    }
+
+    @Test("JSON retains legacy keys, nullable seek time, decoding statistics and word evidence")
+    func roundTripJSON() throws {
+        let text = "한글 \"A/B\" &\n<test>"
+        var timings = TranscriptTimings()
+        timings.decodingWordTimestamps = 0.75
+        timings.totalKVUpdateRuns = 12
+        let segment = CaptionSegment(
+            id: 5, seek: 125, start: 1.25, end: 3.5, text: text, tokens: [7],
+            tokenLogProbs: [[7: -0.25, 10: -0.5]], temperature: 0.2, avgLogprob: -0.25,
+            compressionRatio: 1.5, noSpeechProb: 0.1,
+            words: [.init(word: text, tokens: [7], start: 1.5, end: 3.25, probability: 0.875)]
+        )
+        for seekTime in [nil, Float(1.25)] {
+            let result = Transcript(text: text, segments: [segment], language: "ko", timings: timings, seekTime: seekTime)
+            let file = try write(result, format: .json)
+            let data = Data(file.utf8)
+            let raw = try #require(try JSONSerialization.jsonObject(with: data) as? [String: Any])
+            #expect(Set(raw.keys) == ["text", "segments", "language", "timings", "seekTime"])
+            if seekTime == nil { #expect(raw["seekTime"] is NSNull) }
+            let decoded = try JSONDecoder().decode(Transcript.self, from: data)
+            #expect(decoded.text == text)
+            #expect(decoded.language == "ko")
+            #expect(decoded.seekTime == seekTime)
+            #expect(decoded.timings.decodingWordTimestamps == 0.75)
+            #expect(decoded.timings.totalKVUpdateRuns == 12)
+            #expect(decoded.segments == [segment])
+            #expect(try write(decoded, format: .json) == file)
+        }
+    }
+
+    @Test("A cancelled export leaves a previously saved document intact")
+    func cancelledExportPreservesDestination() async throws {
+        let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: root) }
+        let file = root.appendingPathComponent("Interview.srt")
+        try "Original".write(to: file, atomically: true, encoding: .utf8)
+        let result = Transcript(
+            text: "Edited", segments: [.init(start: 0, end: 1, text: "Edited")], language: "en", timings: .init()
+        )
+        let outcome = await Task {
+            withUnsafeCurrentTask { $0?.cancel() }
+            return ExportService.write(result, to: file, fileType: .srt, frameRate: 30)
+        }.value
+        guard case .cancelled = outcome else {
+            Issue.record("Cancellation must not report success or a write error.")
+            return
+        }
+        #expect(try String(contentsOf: file, encoding: .utf8) == "Original")
     }
 
     @Test("Changing formats replaces only the export extension and preserves dotted file names")
@@ -70,7 +154,7 @@ struct ExportTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let existing = root.appendingPathComponent("Interview.srt")
         try "Original".write(to: existing, atomically: true, encoding: .utf8)
-        let result = TranscriptionResult(
+        let result = Transcript(
             text: "Edited", segments: [.init(start: 0, end: 2, text: "Edited")], language: "en", timings: .init()
         )
         let selected = root.appendingPathComponent("Interview.txt")
@@ -116,10 +200,10 @@ struct ExportTests {
 
     @Test("Word output requires usable timing, not just stale text, and labels require a real assignment")
     func availableExportControls() async throws {
-        let word = WordTiming(word: "There", tokens: [0], start: 1, end: 2, probability: 1)
+        let word = CaptionWord(word: "There", tokens: [0], start: 1, end: 2, probability: 1)
         let segments = [
-            TranscriptionSegment(start: 0, end: 1, text: " "),
-            TranscriptionSegment(start: 1, end: 2, text: "There", words: [word]),
+            CaptionSegment(start: 0, end: 1, text: " "),
+            CaptionSegment(start: 1, end: 2, text: "There", words: [word]),
         ]
         let prepared = await request(segments, speaker: "Host").prepare()
         let plan = try #require(prepared)
@@ -127,7 +211,7 @@ struct ExportTests {
         #expect(!plan.hasAssignedSpeakers)
         #expect(plan.segments[0].words == nil)
         #expect(plan.cues[0].text == "There")
-        let changed = [TranscriptionSegment(start: 1, end: 2, text: "Edited", words: [word])]
+        let changed = [CaptionSegment(start: 1, end: 2, text: "Edited", words: [word])]
         let afterEdit = await request(changed, speaker: "Host").prepare()
         #expect(afterEdit?.hasWordTimings == false)
         #expect(afterEdit?.hasAssignedSpeakers == true)
@@ -136,8 +220,8 @@ struct ExportTests {
     @Test("Warnings do not interrupt full-document export, and cancelling drops the draft") @MainActor
     func exportCurrentEditsWithoutPreflight() async {
         let viewModel = ContentViewModel()
-        let first = TranscriptionSegment(start: 0, end: 0.2, text: "First")
-        let last = TranscriptionSegment(start: 1, end: 3, text: "Corrected")
+        let first = CaptionSegment(start: 0, end: 0.2, text: "First")
+        let last = CaptionSegment(start: 1, end: 3, text: "Corrected")
         viewModel.transcriptionResult = .init(text: "Old", segments: [first], language: "en", timings: .init())
         viewModel.transcriptionState.confirmedSegments = [first, last]
         viewModel.uiState.focusedSubtitleSegmentIndex = 1
@@ -176,8 +260,8 @@ struct ExportTests {
         defer { try? FileManager.default.removeItem(at: root) }
         let file = root.appendingPathComponent("Interview.fcpxml")
         let viewModel = ContentViewModel()
-        let words = [WordTiming(word: "Edited", tokens: [0], start: 0, end: 1, probability: 1)]
-        let segments = [TranscriptionSegment(start: 0, end: 1, text: "Edited", words: words)]
+        let words = [CaptionWord(word: "Edited", tokens: [0], start: 0, end: 1, probability: 1)]
+        let segments = [CaptionSegment(start: 0, end: 1, text: "Edited", words: words)]
         viewModel.transcriptionResult = .init(text: "Edited", segments: segments, language: "en", timings: .init())
         viewModel.transcriptionState.confirmedSegments = segments
         viewModel.exportOptions = SubtitleExportOptions(
@@ -199,8 +283,8 @@ struct ExportTests {
     func directSaveRejectsInvalidTiming() async {
         let viewModel = ContentViewModel()
         let segments = [
-            TranscriptionSegment(start: 0, end: 0.0001, text: "Too short for SRT"),
-            TranscriptionSegment(start: 2, end: 5, text: "Valid"),
+            CaptionSegment(start: 0, end: 0.0001, text: "Too short for SRT"),
+            CaptionSegment(start: 2, end: 5, text: "Valid"),
         ]
         viewModel.transcriptionResult = .init(text: "Original", segments: segments, language: "en", timings: .init())
         viewModel.transcriptionState.confirmedSegments = segments
@@ -218,12 +302,12 @@ struct ExportTests {
         let model = ContentViewModel()
         defer { model.prepareForClose() }
         let original = [
-            TranscriptionSegment(start: 0.0005, end: 2, text: "Hello", words: [
+            CaptionSegment(start: 0.0005, end: 2, text: "Hello", words: [
                 .init(word: "Hello", tokens: [1], start: 0.2, end: 1, probability: 0.9),
             ]),
-            TranscriptionSegment(start: 2, end: 4, text: "Goodbye"),
+            CaptionSegment(start: 2, end: 4, text: "Goodbye"),
         ]
-        let document = TranscriptionResult(text: "Hello Goodbye", segments: original, language: "en", timings: .init())
+        let document = Transcript(text: "Hello Goodbye", segments: original, language: "en", timings: .init())
         model.transcriptionResult = document
         model.transcriptionState.confirmedSegments = original
         model.transcriptionState.speakerAssignments = [.init(speakerID: 3), nil]
@@ -244,18 +328,20 @@ struct ExportTests {
         #expect(model.applyTranslation(draft))
         manager.endUndoGrouping()
         #expect(!model.applyTranslation(draft))
-        #expect(document.segments.first?.words == nil)
-        #expect(document.segments.map(\.text) == ["Hello\n안녕", "Goodbye\n잘 가"])
+        let translated = try #require(model.transcriptionResult?.segments)
+        #expect(translated.first?.words == nil)
+        #expect(translated.map(\.text) == ["Hello\n안녕", "Goodbye\n잘 가"])
+        #expect(document.segments == original)
         #expect(model.speakerAssignment(forSegmentAt: 0)?.speakerID == 3)
         for format in [SubtitleFileType.srt, .vtt, .fcpxml] {
-            let prepared = await request(document.segments, format: format, words: true).prepare()
+            let prepared = await request(translated, format: format, words: true).prepare()
             let plan = try #require(prepared)
             let file = try write(plan, frameRate: 30)
             #expect(file.contains("Hello\n안녕"))
             #expect(file.contains("Goodbye\n잘 가"))
         }
         manager.undo()
-        #expect(document.segments == original)
+        #expect(model.transcriptionResult?.segments == original)
         model.transcriptionResult = .init(text: document.text, segments: original, language: "en", timings: .init())
         #expect(!model.applyTranslation(fileDraft))
         #expect(model.transcriptionState.confirmedSegments == original)
@@ -264,12 +350,12 @@ struct ExportTests {
     @Test("Preview navigates precisely the captions emitted by the selected writer", arguments: SubtitleFileType.allCases)
     func previewMatchesFile(format: SubtitleFileType) async throws {
         let words = [
-            WordTiming(word: " Hello", tokens: [1], start: 5.25, end: 6.25, probability: 1),
-            WordTiming(word: " World", tokens: [2], start: 6.5, end: 7, probability: 1),
+            CaptionWord(word: " Hello", tokens: [1], start: 5.25, end: 6.25, probability: 1),
+            CaptionWord(word: " World", tokens: [2], start: 6.5, end: 7, probability: 1),
         ]
         let segments = [
-            TranscriptionSegment(start: 5, end: 8, text: " Hello World ", words: words),
-            TranscriptionSegment(start: 1.25, end: 6, text: "Earlier caption"),
+            CaptionSegment(start: 5, end: 8, text: " Hello World ", words: words),
+            CaptionSegment(start: 1.25, end: 6, text: "Earlier caption"),
         ]
         let prepared = await request(segments, format: format, words: true, speaker: "Host").prepare()
         let plan = try #require(prepared)
@@ -303,7 +389,7 @@ struct ExportTests {
                 #expect(try title.nodes(forXPath: "text/text-style").first?.stringValue == cue.text)
             }
         case .json:
-            let decoded = try JSONDecoder().decode(TranscriptionResult.self, from: Data(file.utf8))
+            let decoded = try JSONDecoder().decode(Transcript.self, from: Data(file.utf8))
             #expect(decoded.segments.map(\.text) == plan.cues.map(\.text))
             #expect(decoded.segments.map(\.id) == [0, 1])
             #expect(decoded.segments.last?.words == words)
@@ -321,8 +407,8 @@ struct ExportTests {
         let shortToken = String(repeating: "가", count: 29)
         let line = String(repeating: "a", count: 22) + " " + String(repeating: "b", count: 22)
         let input = [
-            TranscriptionSegment(start: 3, end: 6, text: line),
-            TranscriptionSegment(start: 0, end: 2, text: shortToken),
+            CaptionSegment(start: 3, end: 6, text: line),
+            CaptionSegment(start: 0, end: 2, text: shortToken),
         ]
         let original = SubtitleQualityChecker.check(segments: input)
         #expect(original.filter { $0.kind == .longLine }.map(\.segmentIndex) == [0])
@@ -345,11 +431,11 @@ struct ExportTests {
     @Test("Speaker labels count towards each word's layout without duplicating source review rows")
     func wordLayoutIncludesLabels() async throws {
         let words = [
-            WordTiming(word: "One", tokens: [1], start: 0, end: 1, probability: 1),
-            WordTiming(word: " Two", tokens: [2], start: 1, end: 2, probability: 1),
+            CaptionWord(word: "One", tokens: [1], start: 0, end: 1, probability: 1),
+            CaptionWord(word: " Two", tokens: [2], start: 1, end: 2, probability: 1),
         ]
         let name = String(repeating: "X", count: 28)
-        let input = [TranscriptionSegment(start: 0, end: 2, text: "One Two", words: words)]
+        let input = [CaptionSegment(start: 0, end: 2, text: "One Two", words: words)]
         let prepared = await request(input, preset: .shorts, words: true, speaker: name).prepare()
         let plan = try #require(prepared)
         #expect(plan.cues.map(\.text) == ["\(name):\nOne", "\(name):\nTwo"])
@@ -360,15 +446,15 @@ struct ExportTests {
 
     @Test("Missing, stale, incomplete or unsafe words fall back to the complete edited segment")
     func noFabricatedWordTimings() async throws {
-        let word = WordTiming(word: "One", tokens: [1], start: 2, end: 3, probability: 1)
-        let inputs: [[WordTiming]?] = [
+        let word = CaptionWord(word: "One", tokens: [1], start: 2, end: 3, probability: 1)
+        let inputs: [[CaptionWord]?] = [
             nil, [], [word],
             [.init(word: "Old text", tokens: [1], start: 2, end: 4, probability: 1)],
             [word, .init(word: " Two", tokens: [2], start: 3, end: 3, probability: 1)],
             [word, .init(word: " Two", tokens: [2], start: 3, end: .infinity, probability: 1)],
         ]
         for words in inputs {
-            let input = [TranscriptionSegment(start: 2, end: 4, text: "One Two", words: words)]
+            let input = [CaptionSegment(start: 2, end: 4, text: "One Two", words: words)]
             let prepared = await request(input, words: true).prepare()
             let plan = try #require(prepared)
             #expect(plan.fallbackCues == [0])
@@ -381,9 +467,9 @@ struct ExportTests {
     @Test("The save panel goes to blocking timing before overlaps, and to overlaps before reading speed")
     func correctionPriority() async throws {
         let input = [
-            TranscriptionSegment(start: 0, end: 0.2, text: "Fast"),
-            TranscriptionSegment(start: 1, end: 2.5, text: "One"),
-            TranscriptionSegment(start: 2, end: 3, text: "Two"),
+            CaptionSegment(start: 0, end: 0.2, text: "Fast"),
+            CaptionSegment(start: 1, end: 2.5, text: "One"),
+            CaptionSegment(start: 2, end: 3, text: "Two"),
         ]
         let warning = await request(input).prepare()
         #expect(warning?.issueToEdit?.kind == .overlappingTiming)
@@ -396,8 +482,8 @@ struct ExportTests {
     @Test("An invalid caption blocks export even when another caption remains previewable")
     func invalidTimingStillBlocks() async throws {
         let input = [
-            TranscriptionSegment(start: 1, end: 1, text: "Broken"),
-            TranscriptionSegment(start: 2, end: 3, text: "Valid"),
+            CaptionSegment(start: 1, end: 1, text: "Broken"),
+            CaptionSegment(start: 2, end: 3, text: "Valid"),
         ]
         let prepared = await request(input).prepare()
         let plan = try #require(prepared)
@@ -408,8 +494,8 @@ struct ExportTests {
 
     @Test("FCPXML never discards positive sub-frame words or emits a zero-duration title")
     func positiveSubframeTitles() async throws {
-        let word = WordTiming(word: "A&B", tokens: [0], start: 0, end: 0.005, probability: 1)
-        let input = [TranscriptionSegment(start: 0, end: 0.005, text: "A&B", words: [word])]
+        let word = CaptionWord(word: "A&B", tokens: [0], start: 0, end: 0.005, probability: 1)
+        let input = [CaptionSegment(start: 0, end: 0.005, text: "A&B", words: [word])]
         let prepared = await request(input, format: .fcpxml, words: true).prepare()
         let plan = try #require(prepared)
         for (rate, frame) in [(24.0, "1/24s"), (29.97, "1001/30000s"), (59.94, "1001/60000s")] {

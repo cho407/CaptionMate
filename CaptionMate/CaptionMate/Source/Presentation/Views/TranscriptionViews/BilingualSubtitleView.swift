@@ -15,8 +15,8 @@
 //
 
 import SwiftUI
+import CaptionMateKit
 import Translation
-import WhisperKit
 
 struct BilingualSubtitleView: View {
     @ObservedObject var viewModel: ContentViewModel
@@ -32,7 +32,7 @@ struct BilingualSubtitleView: View {
     @State private var error: LocalizedStringKey?
     @State private var completed = 0
 
-    init(viewModel: ContentViewModel, document: TranscriptionResult) {
+    init(viewModel: ContentViewModel, document: Transcript) {
         self.viewModel = viewModel
         _draft = State(initialValue: BilingualDraft(document: document, original: viewModel.transcriptionState.confirmedSegments))
     }

@@ -19,7 +19,6 @@ import CaptionMateKit
 import AVFoundation
 import Foundation
 import Testing
-import WhisperKit
 
 struct CaptionWorkspaceTests {
     @Test("SRT and WebVTT retain timestamps and multiline text, rejecting partial imports")
@@ -115,8 +114,8 @@ struct CaptionWorkspaceTests {
     @Test("Undo restores a deleted Korean correction and then its original word timings") @MainActor
     func composedEditAndDeleteHistory() {
         let model = ContentViewModel()
-        let words = [WordTiming(word: "원문", tokens: [1], start: 1, end: 2, probability: 1)]
-        let cues: [TranscriptionSegment] = [
+        let words = [CaptionWord(word: "원문", tokens: [1], start: 1, end: 2, probability: 1)]
+        let cues: [CaptionSegment] = [
             .init(start: 0, end: 1, text: "Keep"),
             .init(start: 1, end: 2, text: "원문", words: words),
         ]
@@ -154,7 +153,7 @@ struct CaptionWorkspaceTests {
     @Test("At a shared boundary the newer cue wins; overlapping voices resume and silence has no highlight")
     func playheadUsesOriginalIndices() {
         let timeline = PlaybackIndex([
-            TranscriptionSegment(start: 2, end: 3, text: "Reply"),
+            CaptionSegment(start: 2, end: 3, text: "Reply"),
             .init(start: 0, end: 5, text: "Host"),
             .init(start: 3, end: 4, text: "Guest"),
             .init(start: 7, end: 7, text: "Invalid"),
@@ -172,7 +171,7 @@ struct CaptionWorkspaceTests {
 
     @Test("Silence, elapsed time and text length bound paragraphs even without speaker labels")
     func breaksLongMonologues() {
-        let cues: [TranscriptionSegment] = [
+        let cues: [CaptionSegment] = [
             .init(start: 0, end: 1, text: "First"),
             .init(start: 3, end: 12, text: "After silence"),
             .init(start: 12, end: 24, text: "After 20 seconds"),
@@ -185,7 +184,7 @@ struct CaptionWorkspaceTests {
 
     @Test("Next and previous review wrap and continue near the corrected issue")
     func reviewNavigation() throws {
-        let cues: [TranscriptionSegment] = [
+        let cues: [CaptionSegment] = [
             .init(start: 0, end: 1, text: String(repeating: "a", count: 20)),
             .init(start: 1, end: 3, text: "Fine"),
             .init(start: 3, end: 4, text: String(repeating: "b", count: 22)),
@@ -203,9 +202,9 @@ struct CaptionWorkspaceTests {
     @Test("Fixing a filtered cue keeps the review panel open and removes the resolved issue") @MainActor
     func reviewWhileEditing() throws {
         let model = ContentViewModel()
-        let cue = TranscriptionSegment(start: 1, end: 2, text: String(repeating: "가", count: 20))
+        let cue = CaptionSegment(start: 1, end: 2, text: String(repeating: "가", count: 20))
         model.transcriptionState.confirmedSegments = [cue]
-        model.transcriptionResult = TranscriptionResult(text: cue.text, segments: [cue], language: "ko", timings: .init())
+        model.transcriptionResult = Transcript(text: cue.text, segments: [cue], language: "ko", timings: .init())
         model.openSubtitleReview(filter: .readingSpeed)
         model.focusSubtitleIssue(try #require(model.uiState.subtitleQualityIssues.first))
         model.updateTranscriptionSegmentText(at: 0, text: "안녕하세요")
@@ -222,7 +221,7 @@ struct CaptionWorkspaceTests {
         undo.groupsByEvent = false
         model.subtitleUndoManager = undo
         let dictionary = CaptionDictionary(["캡션": "자막", "캡션 메이트": "CaptionMate", "CaptionMate": "CM", "C++": "$1"])
-        let original: [TranscriptionSegment] = [
+        let original: [CaptionSegment] = [
             .init(start: 1, end: 3, text: "캡션 메이트, 캡션"),
             .init(start: 3, end: 4, text: "C++ CaptionMate"),
         ]
