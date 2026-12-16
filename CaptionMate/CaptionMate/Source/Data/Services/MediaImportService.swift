@@ -58,6 +58,12 @@ enum MediaImportService {
             UTType(filenameExtension: url.pathExtension)?.conforms(to: .movie) == true
         }
 
+        var movieAsset: AVURLAsset {
+            AVURLAsset(url: url, options: [
+                AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue,
+            ])
+        }
+
         func validateProjectSource() throws {
             try validate()
             // Movies are checked after extraction, before the project link is committed.
@@ -96,9 +102,7 @@ enum MediaImportService {
         }
 
         if isMovie {
-            let asset = AVURLAsset(url: source.url, options: [
-                AVURLAssetReferenceRestrictionsKey: AVAssetReferenceRestrictions.forbidAll.rawValue,
-            ])
+            let asset = source.movieAsset
             let tracks = try await asset.loadTracks(withMediaType: .audio)
             try Task.checkCancellation()
             guard !tracks.isEmpty else { throw MediaImportError.noAudioTrack }

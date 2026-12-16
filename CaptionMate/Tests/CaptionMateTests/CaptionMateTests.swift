@@ -108,12 +108,14 @@ struct ContentViewModelTests {
         viewModel.subtitleUndoManager = manager
         viewModel.speakerDiarizationSpeakerCount = 2
         manager.beginUndoGrouping()
-        let first = try #require(viewModel.beginSpeakerDiarization(audioSamplesProvider: { [0] }))
+        let firstRun = viewModel.beginSpeakerDiarization(audioSamplesProvider: { [0] })
+        let first = try #require(firstRun)
         await first.value
         manager.endUndoGrouping()
         #expect(viewModel.transcriptionState.speakerDiarization.detectedSpeakerCount == 2)
         viewModel.speakerDiarizationSpeakerCount = 1
-        let second = try #require(viewModel.beginSpeakerDiarization(audioSamplesProvider: { [0] }))
+        let secondRun = viewModel.beginSpeakerDiarization(audioSamplesProvider: { [0] })
+        let second = try #require(secondRun)
         await gate.waitUntilRequested()
         manager.undo()
         #expect(viewModel.transcriptionState.speakerDiarization.isRunning)
@@ -1483,7 +1485,7 @@ struct ContentViewModelTests {
             localURL: localURL, sourceURL: localURL, sourceBookmarkData: nil,
             displayName: "Obsolete", sidecar: nil, sidecarURL: nil, sidecarRestoreError: nil
         ))
-        await task.value
+        #expect(await task.value == false)
         #expect(viewModel.transcriptionState.confirmedSegments.first?.text == "Newer document")
         #expect(viewModel.audioState.audioFileName == "Newer")
         #expect(!FileManager.default.fileExists(atPath: localURL.path))
@@ -2509,8 +2511,8 @@ struct ContentViewModelTests {
         let file = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: file) }
         let bytes = Data("abc".utf8)
-        let artifact = NanoModelStore.Artifact(path: "example", bytes: 3,
-                                              sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
+        let artifact = ModelInstallation.Artifact(path: "example", bytes: 3,
+                                                 sha256: SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined())
         try bytes.write(to: file)
         try artifact.verify(file)
         try Data("abd".utf8).write(to: file)
@@ -2537,6 +2539,25 @@ struct ContentViewModelTests {
         #expect(model.setupModel == "openai_whisper-tiny")
         state.modelState = .loaded
         #expect(model.setupModel == nil)
+    }
+
+    @Test("First-use setup follows only its own queued download and returns to the recommended model on cancel")
+    @MainActor func firstUseSetupQueue() {
+        let model = ContentViewModel()
+        defer { model.prepareForClose() }
+        let state = model.modelManagementState
+        model.audioState.importedAudioURL = URL(fileURLWithPath: "/tmp/voice.wav")
+        state.availableModels = ["openai_whisper-small"]
+        state.catalogLoadState = .ready
+        state.maxConcurrentDownloads = 0
+        let name = "openai_whisper-small"
+        model.selectModel(name)
+        #expect(model.setupDownload == name && model.setupModel == nil)
+        model.cancelDownload(name)
+        #expect(model.setupDownload == nil && model.setupModel == name)
+        model.downloadModel(name)
+        #expect(state.isQueued(model: name) && model.setupDownload == nil)
+        model.cancelDownload(name)
     }
 
     @Test("모델 카탈로그 크기 추정과 캐시 테스트")
@@ -4120,7 +4141,8 @@ final class SpeakerDiarizationIntegrationSmokeTests: XCTestCase {
             throw XCTSkip("CAPTIONMATE_SPEAKER_SMOKE_AUDIO_PATH must point to a local audio file.")
         }
 
-        guard let modelRoot = SpeakerDiarizationModelStore.defaultRootURL() else {
+        let localFixture = environment["CAPTIONMATE_SPEAKER_SMOKE_MODEL_PATH"].map { URL(filePath: $0) }
+        guard let modelRoot = localFixture ?? SpeakerDiarizationModelStore.defaultRootURL() else {
             throw XCTSkip("Document directory is unavailable.")
         }
 

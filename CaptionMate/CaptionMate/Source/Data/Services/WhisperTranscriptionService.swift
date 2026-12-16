@@ -48,7 +48,7 @@ enum WhisperTranscriptionService {
         let windowSamples = kit.featureExtractor.windowSamples ?? Constants.defaultWindowSamples
         let source = try AudioWindowReader.File(path: path, start: options.clipTimestamps.first ?? 0)
         let sampleCount: Int
-        var results: [TranscriptionResult] = []
+        var merger = WhisperWindowMerger(options: options)
 
         // The app requests either the entire file or a single file-relative seek.
         // Short audio, non-VAD decoding and explicit clip ranges retain SDK semantics.
@@ -61,10 +61,10 @@ enum WhisperTranscriptionService {
 
             func decodeBatch() async throws {
                 guard let last = batch.last else { return }
-                let decoded = try await transcribe(
-                    chunks: batch, firstWindowID: firstWindowID, using: kit, options: options, callback: callback
+                try await transcribe(
+                    chunks: batch, firstWindowID: firstWindowID, using: kit, options: options,
+                    callback: callback, into: &merger
                 )
-                results.append(contentsOf: decoded)
                 firstWindowID += batch.count
                 batch.removeAll(keepingCapacity: true)
                 // WhisperKit replaces kit.progress after each batch. Publish only
@@ -96,17 +96,15 @@ enum WhisperTranscriptionService {
                 let chunks = try await chunker.chunkAll(
                     audioArray: samples, maxChunkLength: windowSamples, decodeOptions: options
                 )
-                results = try await transcribe(
-                    chunks: chunks, firstWindowID: 0, using: kit, options: options, callback: callback
+                try await transcribe(
+                    chunks: chunks, firstWindowID: 0, using: kit, options: options, callback: callback, into: &merger
                 )
             } else {
-                results = try await kit.transcribe(audioArray: samples, decodeOptions: options, callback: callback)
+                try await transcribe(samples: samples, using: kit, options: options, callback: callback, into: &merger)
             }
         }
 
-        try Task.checkCancellation()
-        let result = TranscriptionUtilities.mergeTranscriptionResults(results)
-        trimPadding(in: result, sampleCount: sampleCount)
+        let result = try merger.finish(sampleCount: sampleCount)
         try Task.checkCancellation()
         if let progress {
             progress.totalUnitCount = Int64(max(1, sampleCount - source.startSample))
@@ -115,13 +113,26 @@ enum WhisperTranscriptionService {
         return result
     }
 
+    static func transcribe(
+        samples: [Float], using kit: WhisperKit, options: DecodingOptions,
+        callback: TranscriptionCallback?, into merger: inout WhisperWindowMerger
+    ) async throws {
+        try Task.checkCancellation()
+        let results = try await kit.transcribe(audioArray: samples, decodeOptions: options, callback: callback)
+        for result in results {
+            try await WhisperWindowMerger.recoverSpeech(in: result, samples: samples, using: kit, options: options)
+            try merger.append(result, samples: samples, tokenizer: kit.tokenizer)
+        }
+    }
+
     private static func transcribe(
         chunks: [AudioChunk],
         firstWindowID: Int,
         using kit: WhisperKit,
         options: DecodingOptions,
-        callback: TranscriptionCallback?
-    ) async throws -> [TranscriptionResult] {
+        callback: TranscriptionCallback?,
+        into merger: inout WhisperWindowMerger
+    ) async throws {
         try Task.checkCancellation()
         kit.progress.totalUnitCount = Int64(chunks.count)
         var chunkOptions = options
@@ -140,14 +151,17 @@ enum WhisperTranscriptionService {
         try Task.checkCancellation()
 
         // Do not let the SDK's convenience merge discard failed chunks.
-        var decoded: [TranscriptionResult] = []
         for (index, result) in results.enumerated() {
+            let chunk = chunks[index]
             for output in try result.get() {
-                applySeekOffset(chunks[index].seekOffsetIndex, to: output)
-                decoded.append(output)
+                try await WhisperWindowMerger.recoverSpeech(
+                    in: output, samples: chunk.audioSamples, using: kit, options: chunkOptions
+                )
+                try merger.append(output, samples: chunk.audioSamples, offset: chunk.seekOffsetIndex,
+                                  tokenizer: kit.tokenizer)
             }
         }
-        return decoded
+        try Task.checkCancellation()
     }
 
     static func applySeekOffset(_ offset: Int, to result: TranscriptionResult) {
@@ -172,14 +186,21 @@ struct WhisperEngine: TranscriptionEngine {
     static let defaultTokenLimit = Constants.maxTokenContext
     static let formatNames = ModelUtilities.formatModelFiles
 
-    static func remoteModels() async -> (supported: [String], disabled: [String]) {
-        let models = await WhisperKit.recommendedRemoteModels()
+    static func remoteModels(_ data: Data?) -> (supported: [String], disabled: [String]) {
+        let models = data.flatMap { try? JSONDecoder().decode(ModelSupportConfig.self, from: $0) }?
+            .modelSupport() ?? WhisperKit.recommendedModels()
         return (models.supported, models.disabled)
     }
 
-    static func download(_ model: String, from repo: String,
+    static func download(_ model: String, from repo: String, downloadBase: URL,
                          progress: @escaping @Sendable (Progress) -> Void) async throws -> URL {
-        try await WhisperKit.download(variant: model, from: repo, progressCallback: progress)
+        // This public, fixed repository must not inherit credentials from the shell.
+        let folder = try await WhisperKit.download(
+            variant: model, downloadBase: downloadBase, from: repo, token: "", progressCallback: progress
+        )
+        try Task.checkCancellation()
+        try await WhisperVocabulary.matching(folder).stage(in: folder)
+        return folder
     }
 
     var isMultilingual: Bool { kit.modelVariant.isMultilingual }
@@ -198,6 +219,13 @@ struct WhisperEngine: TranscriptionEngine {
         do {
             try Task.checkCancellation()
             kit.modelFolder = request.directory
+            let directory = request.directory
+            kit.tokenizerFolder = try await CancellableAudioWork.run {
+                guard let documents = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else {
+                    throw CocoaError(.fileReadNoSuchFile)
+                }
+                return try WhisperVocabulary.matching(directory).localDirectory(for: directory, documents: documents)
+            }
             state(.prewarming)
             do {
                 try await kit.prewarmModels()
@@ -245,20 +273,33 @@ struct WhisperEngine: TranscriptionEngine {
     func transcribe(_ request: RecognitionRequest, progress: Progress,
                     preview: @escaping PreviewHandler) async throws -> Transcript {
         kit.audioProcessor = AudioProcessor()
-        let options = DecodingOptions(
+        var options = DecodingOptions(
             verbose: false, task: request.translate ? .translate : .transcribe,
             language: request.language, temperature: request.temperature,
             temperatureFallbackCount: request.fallbackCount,
             sampleLength: min(max(request.sampleLength, 1), Self.defaultTokenLimit),
             usePrefillPrompt: request.promptPrefill, detectLanguage: request.language == nil,
             skipSpecialTokens: !request.includeSpecialTokens, withoutTimestamps: false,
-            wordTimestamps: request.alignWords, clipTimestamps: [request.start],
+            wordTimestamps: request.alignWords, clipTimestamps: [0],
             concurrentWorkerCount: min(max(request.workers, 1), 8),
             chunkingStrategy: request.chunking == .vad ? .vad : ChunkingStrategy.none
         )
-        let result = try await WhisperTranscriptionService.transcribeFile(
-            path: request.path, using: kit, options: options, progress: progress, callback: Self.callback(preview)
-        )
+        let result: TranscriptionResult
+        switch request.input {
+        case let .file(path, start):
+            options.clipTimestamps = [start]
+            result = try await WhisperTranscriptionService.transcribeFile(
+                path: path, using: kit, options: options, progress: progress, callback: Self.callback(preview)
+            )
+        case let .clip(samples):
+            var merger = WhisperWindowMerger(options: options)
+            try await WhisperTranscriptionService.transcribe(
+                samples: samples, using: kit, options: options, callback: nil, into: &merger
+            )
+            result = try merger.finish(sampleCount: samples.count)
+            progress.totalUnitCount = 1
+            progress.completedUnitCount = 1
+        }
         try Task.checkCancellation()
         return Self.snapshot(result)
     }

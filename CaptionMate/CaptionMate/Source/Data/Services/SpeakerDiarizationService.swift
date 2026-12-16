@@ -55,74 +55,148 @@ enum SpeakerAssignmentMapper {
         for transcriptionSegments: [CaptionSegment],
         from timelineSegments: [SpeakerTimelineSegment]
     ) -> [SpeakerSegmentAssignment?] {
-        let sortedTimelineSegments = timelineSegments.lazy.filter {
-            $0.speakerID >= 0 && isValidInterval(start: $0.start, end: $0.end)
-        }.sorted { $0.start < $1.start }
-        let indexedSegments = transcriptionSegments.enumerated().lazy.filter {
-            isValidInterval(start: $0.element.start, end: $0.element.end)
-        }.sorted { lhs, rhs in
-            if lhs.element.start == rhs.element.start {
-                if lhs.element.end == rhs.element.end {
-                    return lhs.offset < rhs.offset
-                }
-                return lhs.element.end < rhs.element.end
+        var assignments = Array<SpeakerSegmentAssignment?>(repeating: nil, count: transcriptionSegments.count)
+        forEachOverlap(for: transcriptionSegments, from: timelineSegments) { index, timeline in
+            let speech = Speech(in: transcriptionSegments[index])
+            let activity = speakerActivity(for: speech, from: timeline)
+            if let id = strongestSpeaker(in: activity, for: speech) {
+                assignments[index] = SpeakerSegmentAssignment(speakerID: id)
             }
-            return lhs.element.start < rhs.element.start
         }
-        var assignments = Array<SpeakerSegmentAssignment?>(
-            repeating: nil,
-            count: transcriptionSegments.count
-        )
-        var timelineCursor = 0
-
-        for indexedSegment in indexedSegments {
-            let segment = indexedSegment.element
-            while timelineCursor < sortedTimelineSegments.count,
-                  sortedTimelineSegments[timelineCursor].end <= segment.start {
-                timelineCursor += 1
-            }
-
-            var scanIndex = timelineCursor
-            while scanIndex < sortedTimelineSegments.count,
-                  sortedTimelineSegments[scanIndex].start < segment.end {
-                scanIndex += 1
-            }
-            guard scanIndex > timelineCursor else { continue }
-
-            // Only trust timings that still describe the entire edited cue. With valid
-            // words, activity solely in padding or pauses is not evidence for a label.
-            let words = segment.words.flatMap { hasAlignedWords(in: segment, words: $0) ? $0 : nil }
-            let activity = speakerActivity(
-                for: segment, from: sortedTimelineSegments[timelineCursor ..< scanIndex], words: words
-            )
-            guard let id = strongestSpeaker(in: activity, for: segment, words: words) else { continue }
-            assignments[indexedSegment.offset] = SpeakerSegmentAssignment(speakerID: id)
-        }
-
         return assignments
     }
 
-    // These are accumulated acoustic-overlap candidates, not calibrated confidence.
+    static func mixedSpeakerSegmentIndices(
+        for segments: [CaptionSegment],
+        from timelineSegments: [SpeakerTimelineSegment]
+    ) -> IndexSet {
+        var mixed = IndexSet()
+        guard timelineSegments.count > 1 else { return mixed }
+        forEachOverlap(for: segments, from: timelineSegments) { index, timeline in
+            var count = 0
+            forEachReviewCandidate(for: segments[index], from: timeline) { _ in count += 1 }
+            if count >= 2 { mixed.insert(index) }
+        }
+        return mixed
+    }
+
     static func speakerIDsNeedingReview(
         for segment: CaptionSegment,
         from timelineSegments: [SpeakerTimelineSegment]
     ) -> [Int] {
-        guard isValidInterval(start: segment.start, end: segment.end) else { return [] }
-        let threshold = max(0.25, (segment.end - segment.start) * 0.1)
-        let timeline = timelineSegments.lazy.filter {
-            $0.speakerID >= 0 && isValidInterval(start: $0.start, end: $0.end) &&
-                $0.end > segment.start && $0.start < segment.end
-        }.sorted { $0.start < $1.start }
-        // Review the whole acoustic cue, even if only one voice has aligned words.
-        let activity = speakerActivity(for: segment, from: timeline[...], words: nil)
-        let candidates = activity.compactMap { $0.value.duration >= threshold ? $0.key : nil }.sorted()
-        return candidates.count >= 2 ? candidates : []
+        var candidates: [Int] = []
+        forEachOverlap(for: [segment], from: timelineSegments) { _, timeline in
+            forEachReviewCandidate(for: segment, from: timeline) { candidates.append($0) }
+        }
+        return candidates.count >= 2 ? candidates.sorted() : []
+    }
+
+    private static func forEachReviewCandidate(
+        for segment: CaptionSegment,
+        from timeline: [SpeakerTimelineSegment],
+        _ visit: (Int) -> Void
+    ) {
+        guard let first = timeline.first, timeline.contains(where: { $0.speakerID != first.speakerID }) else { return }
+        let speech = Speech(in: segment)
+        // Keep real activity in internal pauses for review, not the adjacent turns in
+        // outer padding. A long pause must not bury a short, word-aligned reply.
+        let acousticThreshold = max(0.25, (speech.end - speech.start) * 0.1)
+        let speechThreshold = max(0.25, speech.duration * 0.1)
+        for (id, match) in speakerActivity(for: speech, from: timeline) {
+            if match.acousticDuration >= acousticThreshold || match.duration >= speechThreshold {
+                visit(id)
+            }
+        }
+    }
+
+    // SpeakerKit emits start-ordered intervals. Keep the original arrays on that path;
+    // sort only the indices of out-of-order cues, never their decoder metadata.
+    private static func forEachOverlap(
+        for segments: [CaptionSegment],
+        from timelineSegments: [SpeakerTimelineSegment],
+        _ visit: (Int, [SpeakerTimelineSegment]) -> Void
+    ) {
+        guard !segments.isEmpty, !timelineSegments.isEmpty else { return }
+        func valid(_ interval: SpeakerTimelineSegment) -> Bool {
+            interval.speakerID >= 0 && isValidInterval(start: interval.start, end: interval.end)
+        }
+        var timeline = timelineSegments
+        if !timeline.indices.allSatisfy({
+            valid(timeline[$0]) && ($0 == 0 || timeline[$0 - 1].start <= timeline[$0].start)
+        }) {
+            timeline = timelineSegments.filter(valid)
+            timeline.sort { $0.start < $1.start }
+        }
+
+        var cursor = 0
+        var active: [SpeakerTimelineSegment] = []
+        func process(_ index: Int) {
+            let segment = segments[index]
+            guard isValidInterval(start: segment.start, end: segment.end) else { return }
+            // Keep only voices crossing this start. A long background voice must
+            // not pin the cursor and force a rescan of all the expired replies.
+            active.removeAll { $0.end <= segment.start }
+            while cursor < timeline.count, timeline[cursor].start <= segment.start {
+                if timeline[cursor].end > segment.start { active.append(timeline[cursor]) }
+                cursor += 1
+            }
+            // A later cue can end earlier. Look ahead without advancing past its start.
+            let retained = active.count
+            var next = cursor
+            while next < timeline.count, timeline[next].start < segment.end {
+                active.append(timeline[next])
+                next += 1
+            }
+            if !active.isEmpty { visit(index, active) }
+            active.removeLast(active.count - retained)
+        }
+
+        if segments.indices.dropFirst().allSatisfy({ segments[$0 - 1].start <= segments[$0].start }) {
+            for index in segments.indices { process(index) }
+        } else {
+            let indices = segments.indices.filter { segments[$0].start.isFinite }
+                .sorted { segments[$0].start < segments[$1].start }
+            for index in indices { process(index) }
+        }
+    }
+
+    private struct Speech {
+        let words: [CaptionWord]?
+        let start: Float
+        let end: Float
+        let duration: Float
+
+        init(in segment: CaptionSegment, useWords: Bool = true) {
+            // Edited text may no longer correspond to the decoder's word timings.
+            words = useWords ? segment.words.flatMap { hasAlignedWords(in: segment, words: $0) ? $0 : nil } : nil
+            start = words?.first?.start ?? segment.start
+            end = words?.last?.end ?? segment.end
+            duration = words?.reduce(Float.zero) { $0 + $1.duration } ?? (end - start)
+        }
     }
 
     private struct Activity {
         var duration: Float = 0
+        var acousticDuration: Float = 0
         var start: Float = .infinity
         var end: Float = 0
+        var supportedWords = 0
+        private var wordIndex = -1
+        private var wordCoverage: Float = 0
+
+        mutating func add(_ amount: Float, to word: CaptionWord, at index: Int) {
+            if wordIndex != index {
+                wordIndex = index
+                wordCoverage = 0
+            }
+            // Several disjoint fragments can support one word. Count each majority
+            // once, and do not promote a rounded half-word at a speaker boundary.
+            let halfway = word.duration / 2
+            let hadMajority = wordCoverage - halfway > word.end.ulp / 2
+            wordCoverage += amount
+            if !hadMajority, wordCoverage - halfway > word.end.ulp / 2 { supportedWords += 1 }
+            duration += amount
+        }
 
         func temporalFit(start: Float, end: Float) -> Float {
             duration / (max(self.end, end) - min(self.start, start))
@@ -130,64 +204,64 @@ enum SpeakerAssignmentMapper {
     }
 
     private static func speakerActivity(
-        for segment: CaptionSegment,
-        from timeline: ArraySlice<SpeakerTimelineSegment>,
-        words: [CaptionWord]?
+        for speech: Speech,
+        from timeline: [SpeakerTimelineSegment]
     ) -> [Int: Activity] {
         var activity: [Int: Activity] = [:]
         var firstWord = 0
         for interval in timeline {
-            guard interval.end > segment.start else { continue }
-            if let words {
-                // Advance by the sorted raw start, not by a previous speaker's end:
-                // simultaneous voices can cover the same words.
-                while firstWord < words.count, words[firstWord].end <= interval.start {
-                    firstWord += 1
-                }
-                guard firstWord < words.count else { break }
-                guard words[firstWord].start < interval.end else { continue }
-            }
-
+            guard interval.start < speech.end else { break }
+            guard interval.end > speech.start else { continue }
             var match = activity[interval.speakerID] ?? Activity()
             // Count each instant at most once per cluster, even with duplicate intervals.
-            let start = max(segment.start, interval.start, match.end)
-            let end = min(segment.end, interval.end)
-            if end > start {
-                if let words {
-                    var index = firstWord
-                    while index < words.count, words[index].start < end {
-                        match.duration += overlap(
-                            start: start, end: end, otherStart: words[index].start, otherEnd: words[index].end
-                        )
-                        index += 1
-                    }
-                } else {
-                    match.duration += end - start
+            let start = max(speech.start, interval.start, match.end)
+            let end = min(speech.end, interval.end)
+            guard end > start else {
+                // A duplicate can extend past the last word without adding any
+                // coverage. Keep that extent for the temporal-fit comparison.
+                if interval.end > match.end { activity[interval.speakerID]?.end = interval.end }
+                continue
+            }
+            match.acousticDuration += end - start
+            if let words = speech.words {
+                // Simultaneous voices can cover the same words. Advance by the raw
+                // interval start, not by the previous voice's end.
+                while firstWord < words.count, words[firstWord].end <= interval.start { firstWord += 1 }
+                var index = firstWord
+                while index < words.count, words[index].start < end {
+                    let amount = overlap(
+                        start: start, end: end, otherStart: words[index].start, otherEnd: words[index].end
+                    )
+                    if amount > 0 { match.add(amount, to: words[index], at: index) }
+                    index += 1
                 }
+            } else {
+                match.duration = match.acousticDuration
             }
             match.start = min(match.start, interval.start)
-            match.end = max(match.end, interval.end)
+            match.end = interval.end
             activity[interval.speakerID] = match
         }
         return activity
     }
 
-    private static func strongestSpeaker(
-        in activity: [Int: Activity],
-        for segment: CaptionSegment,
-        words: [CaptionWord]?
-    ) -> Int? {
-        guard activity.count > 1 else { return activity.keys.first }
-        let start = words?.first?.start ?? segment.start
-        let end = words?.last?.end ?? segment.end
+    private static func strongestSpeaker(in activity: [Int: Activity], for speech: Speech) -> Int? {
         // Neither cluster numbers nor rounding of the cue's timestamps resolves a tie.
-        guard let dominant = uniqueWinner(in: activity, precision: end.ulp, score: \.duration) else { return nil }
-        let duration = words?.reduce(Float.zero) { $0 + ($1.end - $1.start) } ?? (end - start)
-        // Two strict majorities imply simultaneous speech. Favor a turn matching
-        // the cue over a longer voice talking across it, not a fleeting overlap.
-        guard activity.values.count(where: { $0.duration > duration / 2 }) > 1 else { return dominant }
-        return uniqueWinner(in: activity, precision: end.ulp / (end - start)) { match in
-            match.duration > duration / 2 ? match.temporalFit(start: start, end: end) : 0
+        if activity.count == 1, let (id, match) = activity.first {
+            return speech.words == nil || match.supportedWords > 0 ? id : nil
+        }
+        guard let dominant = uniqueWinner(in: activity, precision: speech.end.ulp, score: \.duration),
+              let leader = activity[dominant],
+              speech.words == nil || leader.supportedWords > 0 else { return nil }
+        // Two strict majorities imply simultaneous speech. A temporally tighter turn
+        // can win a short reply, but cannot displace evidence across more words.
+        let halfway = speech.duration / 2
+        func qualifies(_ match: Activity) -> Bool {
+            match.duration > halfway && match.supportedWords >= leader.supportedWords
+        }
+        guard activity.values.count(where: qualifies) > 1 else { return dominant }
+        return uniqueWinner(in: activity, precision: speech.end.ulp / (speech.end - speech.start)) { match in
+            qualifies(match) ? match.temporalFit(start: speech.start, end: speech.end) : 0
         }
     }
 
@@ -284,18 +358,26 @@ enum SpeakerAssignmentMapper {
         to current: [SpeakerSegmentAssignment?]
     ) -> [Int: String] {
         guard previous.count == current.count, !names.isEmpty else { return [:] }
-        var previousGroups: [Int: Set<Int>] = [:]
-        var currentGroups: [Int: Set<Int>] = [:]
+        // A named group must move as a unit and take on no extra turns. Track
+        // counts per cluster rather than retaining two sets of every cue index.
+        var groups: [Int: (newID: Int?, count: Int)] = [:]
+        var counts: [Int: Int] = [:]
         for index in current.indices {
-            if let id = previous[index]?.speakerID { previousGroups[id, default: []].insert(index) }
-            if let id = current[index]?.speakerID { currentGroups[id, default: []].insert(index) }
+            let newID = current[index]?.speakerID
+            if let newID { counts[newID, default: 0] += 1 }
+            guard let id = previous[index]?.speakerID, names[id] != nil else { continue }
+            var group = groups[id] ?? (newID, 0)
+            if group.newID != newID { group.newID = nil }
+            group.count += 1
+            groups[id] = group
         }
-        let namedGroups = Dictionary(uniqueKeysWithValues: previousGroups.compactMap { id, turns in
-            names[id].map { (turns, $0) }
-        })
-        return currentGroups.reduce(into: [:]) { result, entry in
-            if let name = namedGroups[entry.value] { result[entry.key] = name }
+        var result: [Int: String] = [:]
+        for (id, group) in groups {
+            if let newID = group.newID, counts[newID] == group.count {
+                result[newID] = names[id]
+            }
         }
+        return result
     }
 
     static func preservedAssignments(
@@ -303,56 +385,21 @@ enum SpeakerAssignmentMapper {
         from sourceSegments: [CaptionSegment],
         assignments: [SpeakerSegmentAssignment?]
     ) -> [SpeakerSegmentAssignment?] {
-        let sortedSources = sourceSegments.indices.compactMap { sourceIndex -> (
-            segment: CaptionSegment,
-            assignment: SpeakerSegmentAssignment
-        )? in
-            guard assignments.indices.contains(sourceIndex),
-                  let assignment = assignments[sourceIndex] else {
-                return nil
-            }
-            return (sourceSegments[sourceIndex], assignment)
-        }
-        .sorted {
-            if $0.segment.start == $1.segment.start {
-                return $0.segment.end < $1.segment.end
-            }
-            return $0.segment.start < $1.segment.start
-        }
-        let indexedTargets = targetSegments.enumerated().sorted {
-            if $0.element.start == $1.element.start {
-                return $0.element.end < $1.element.end
-            }
-            return $0.element.start < $1.element.start
+        let sources = sourceSegments.indices.compactMap { index -> SpeakerTimelineSegment? in
+            guard assignments.indices.contains(index), let assignment = assignments[index] else { return nil }
+            return SpeakerTimelineSegment(
+                speakerID: assignment.speakerID, start: sourceSegments[index].start, end: sourceSegments[index].end
+            )
         }
         var preserved = Array<SpeakerSegmentAssignment?>(repeating: nil, count: targetSegments.count)
-        var sourceCursor = 0
-
-        for (targetIndex, segment) in indexedTargets {
-            while sourceCursor < sortedSources.count,
-                  sortedSources[sourceCursor].segment.end <= segment.start {
-                sourceCursor += 1
+        forEachOverlap(for: targetSegments, from: sources) { index, timeline in
+            // Explicit edits preserve existing labels, including their deterministic tie rule.
+            let speech = Speech(in: targetSegments[index], useWords: false)
+            let winner = speakerActivity(for: speech, from: timeline).max { lhs, rhs in
+                if lhs.value.duration == rhs.value.duration { return lhs.key > rhs.key }
+                return lhs.value.duration < rhs.value.duration
             }
-
-            var speakerScores: [Int: Float] = [:]
-            var scanIndex = sourceCursor
-
-            while scanIndex < sortedSources.count,
-                  sortedSources[scanIndex].segment.start < segment.end {
-                let score = overlap(
-                    start: segment.start,
-                    end: segment.end,
-                    otherStart: sortedSources[scanIndex].segment.start,
-                    otherEnd: sortedSources[scanIndex].segment.end
-                )
-                if score > 0 {
-                    let speakerID = sortedSources[scanIndex].assignment.speakerID
-                    speakerScores[speakerID, default: 0] += score
-                }
-                scanIndex += 1
-            }
-
-            preserved[targetIndex] = bestAssignment(from: speakerScores)
+            if let winner { preserved[index] = SpeakerSegmentAssignment(speakerID: winner.key) }
         }
 
         return preserved
@@ -373,7 +420,7 @@ enum SpeakerAssignmentMapper {
         return wordEnds
     }
 
-    private static func hasAlignedWords(
+    static func hasAlignedWords(
         in segment: CaptionSegment,
         words: [CaptionWord],
         onWordEnd: (String.Index) -> Void = { _ in }
@@ -470,19 +517,6 @@ enum SpeakerAssignmentMapper {
             tokenOffset += part.tokens.count
         }
         return parts
-    }
-
-    private static func bestAssignment(from speakerScores: [Int: Float]) -> SpeakerSegmentAssignment? {
-        guard let bestSpeaker = speakerScores.max(by: { lhs, rhs in
-            if lhs.value == rhs.value {
-                return lhs.key > rhs.key
-            }
-            return lhs.value < rhs.value
-        }) else {
-            return nil
-        }
-
-        return SpeakerSegmentAssignment(speakerID: bestSpeaker.key)
     }
 
     private static func overlap(

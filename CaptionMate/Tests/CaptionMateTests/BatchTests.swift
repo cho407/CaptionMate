@@ -52,7 +52,8 @@ private final class SubtitleFileSession: TranscriptionEngine {
 
     func transcribe(_ request: RecognitionRequest, progress: Progress,
                     preview: @escaping PreviewHandler) async throws -> Transcript {
-        let url = URL(fileURLWithPath: request.path)
+        guard case let .file(path, _) = request.input else { throw CocoaError(.fileReadUnsupportedScheme) }
+        let url = URL(fileURLWithPath: path)
         guard !isClosed else { throw CocoaError(.fileReadUnknown) }
         let cues = try SubtitleImport.read(url)
         progress.totalUnitCount = Int64(cues.count)
@@ -163,6 +164,26 @@ struct BatchTests {
         #expect(original[0].end == 60.62)
     }
 
+    @Test("Word alignment stays inside its caption or falls back to intact caption text")
+    func boundedWords() throws {
+        let words = [
+            WordTiming(word: "One", tokens: [1], start: 119.8, end: 120.45, probability: 0.95),
+            WordTiming(word: " two", tokens: [2], start: 120.4, end: 121.2, probability: 0.8)
+        ]
+        let first = TranscriptionSegment(start: 120, end: 121, text: "One two", words: words)
+        let last = TranscriptionSegment(start: 122, end: 123, text: "End", words: [
+            WordTiming(word: "End", tokens: [3], start: 122, end: 122, probability: 0.94)
+        ])
+        let result = TranscriptionResult(text: "One two End", segments: [first, last], language: "en", timings: .init())
+        WhisperTranscriptionService.trimPadding(in: result, sampleCount: 125 * WhisperKit.sampleRate)
+        let aligned = try #require(result.segments.first?.words)
+        #expect(aligned.map(\.start) == [120, 120.45])
+        #expect(aligned.map(\.end) == [120.45, 121])
+        #expect(aligned.map(\.tokens) == [[1], [2]])
+        #expect(result.segments.last?.words == nil)
+        #expect(result.segments.last?.text == "End")
+    }
+
     @Test("Translation presets omit English-only and OpenAI Turbo, not full-depth Argmax variants")
     func compatibleModels() {
         let turbo = "openai_whisper-large-v3-v20240930_626MB"
@@ -230,6 +251,30 @@ struct BatchTests {
         model.setBatchQueue(urls, needsSecurityScopedAccess: false)
         await model.loadBatchItem(at: 0, confirmingChanges: false)
         try await body(model, store, urls)
+    }
+
+    @Test("A single silent file stays ready to retry without opening an empty editor", arguments: ["", " \n\t"])
+    func silentFileRetry(_ empty: String) async throws {
+        try await withQueue { model, _, _ in
+            let audio = try #require(model.audioState.importedAudioURL)
+            model.decode = { _ in empty }
+            model.transcribeFile(path: audio.path)
+            model.uiState.isTranscribingView = true
+            let task = try #require(model.transcriptionTaskForTesting)
+            await task.value
+            #expect(!model.uiState.isTranscribingView)
+            #expect(model.uiState.userMessage?.kind == .warning)
+            #expect(model.audioState.importedAudioURL == audio)
+            #expect(!model.isTranscriptionBusy)
+            #expect(model.transcriptionResult == nil)
+            #expect(!model.canExportTranscription)
+            model.decode = { _ in "Recovered" }
+            model.transcribeFile(path: audio.path)
+            let retry = try #require(model.transcriptionTaskForTesting)
+            await retry.value
+            #expect(model.transcriptionResult?.text == "Recovered")
+            #expect(model.canExportTranscription)
+        }
     }
 
     @Test("Only an explicit start processes the remaining files and each same-name take is saved separately")

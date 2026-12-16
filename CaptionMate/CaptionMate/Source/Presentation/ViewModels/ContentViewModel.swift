@@ -131,7 +131,8 @@ class ContentViewModel: ObservableObject {
     @Published private var isLoadingModel = false
     @Published private var isReleasingModel = false
     private var activeTranscribeTaskID: UUID?
-    private var transcribeTask: Task<Void, Never>?
+    @Published private var transcribeTask: Task<Void, Never>?
+    @Published private(set) var cueRevision: CueRevision?
     private var activeSpeakerDiarizationTaskID: UUID?
     private var activeSpeakerDiarizationModelTaskID: UUID?
     private var speakerDiarizationModelTask: Task<Void, Never>?
@@ -397,7 +398,7 @@ class ContentViewModel: ObservableObject {
     var supportsTranslation: Bool { engine?.supportsTranslation == true }
     @AppStorage("selectedTask") var selectedTask: String = "transcribe"
     @AppStorage("selectedLanguage") var selectedLanguage: String = "english"
-    @AppStorage("repoName") var repoName: String = "argmaxinc/whisperkit-coreml"
+    let repoName = ModelCatalogService.whisperRepository
 
     @AppStorage("enableTimestamps") var enableTimestamps: Bool = true
     @AppStorage("enablePromptPrefill") var enablePromptPrefill: Bool =
@@ -478,6 +479,11 @@ class ContentViewModel: ObservableObject {
         !isBatchTranscribing && !audioState.isTranscribing && !isTranscriptionBusy && !isSpeakerDiarizationBusy &&
             !isLoadingModel && !isReleasingModel && modelLoadTask == nil
     }
+    var previewMovie: MediaImportService.Source? {
+        guard canPlayImportedAudio, let source = activeSourceAudioAccess, source.isMovie else { return nil }
+        return source
+    }
+
     var canPlayImportedAudio: Bool {
         !audioState.isTranscribing && audioState.importedAudioURL != nil
     }
@@ -832,6 +838,13 @@ class ContentViewModel: ObservableObject {
     }
 
     /// Offer setup only when a recording actually needs it. Opening subtitles never requires inference.
+    var setupDownload: String? {
+        guard let model = pendingModelLoadAfterDownload, audioState.importedAudioURL != nil,
+              modelManagementState.isDownloading(model: model) || modelManagementState.isQueued(model: model)
+        else { return nil }
+        return model
+    }
+
     var setupModel: String? {
         let state = modelManagementState
         guard audioState.importedAudioURL != nil, canChangeModel, !isExporting,
@@ -1260,7 +1273,7 @@ class ContentViewModel: ObservableObject {
         cancelAudioProcessingTasks()
         audioPlayer = nil
         cleanupPreviousAudioFile()
-        activeSourceAudioAccess = preparedURL == nil ? source : nil
+        activeSourceAudioAccess = source
         let playbackURL = preparedURL ?? source.url
         audioState.importedAudioURL = playbackURL
         audioState.temporaryAudioURL = preparedURL
@@ -1354,6 +1367,7 @@ class ContentViewModel: ObservableObject {
         let sidecar: CaptionMateSidecar?
         let sidecarURL: URL?
         let sidecarRestoreError: String?
+        var movie: MediaImportService.Source?
     }
 
     nonisolated private static func prepareAudioImport(
@@ -1378,7 +1392,8 @@ class ContentViewModel: ObservableObject {
             displayName: sourceURL.deletingPathExtension().lastPathComponent,
             sidecar: sidecarResult.sidecar,
             sidecarURL: sidecarResult.url,
-            sidecarRestoreError: sidecarResult.errorMessage
+            sidecarRestoreError: sidecarResult.errorMessage,
+            movie: source.isMovie ? source : nil
         )
     }
 
@@ -1599,6 +1614,7 @@ class ContentViewModel: ObservableObject {
     private func cancelActiveTranscriptionTask() {
         // The task owns its models until its terminal defer has run.
         transcribeTask?.cancel()
+        cueRevision = nil
     }
 
     var isTranscriptionProgressVisible: Bool {
@@ -1612,6 +1628,10 @@ class ContentViewModel: ObservableObject {
     }
 
     func cancelTranscription() {
+        if transcribeTask != nil, activeTranscribeTaskID == nil {
+            cancelCueRevision()
+            return
+        }
         if isBatchTranscribing {
             cancelBatchTranscription()
             return
@@ -2380,10 +2400,7 @@ class ContentViewModel: ObservableObject {
         let localModelPath = modelManagementState.localModelPath
 
         let task = Task.detached(priority: .background) { [weak self] in
-            // Only remove a folder created by this attempt. A retry may reuse
-            // partial files, and a catalog refresh may not have finished yet.
-            let target = try? ModelCatalogService.modelFolderURL(for: model, in: localModelPath)
-            let canRemovePartial = target.map { !FileManager.default.fileExists(atPath: $0.path) } ?? false
+
             do {
                 let resourceValues = try documents
                     .resourceValues(forKeys: [.volumeAvailableCapacityKey])
@@ -2460,7 +2477,7 @@ class ContentViewModel: ObservableObject {
                             }
 
                             self.modelManagementState
-                                .downloadProgress[model] = Float(progress.fractionCompleted)
+                                .downloadProgress[model] = min(Float(progress.fractionCompleted), 0.99)
 
                             // 다운로드 중 디스크 공간 재확인 (50% 이상 다운로드된 경우에만)
                             if progress.fractionCompleted > 0.5 {
@@ -2487,14 +2504,7 @@ class ContentViewModel: ObservableObject {
                     }
                 )
 
-                // 작업이 취소되었는지 확인
-                if Task.isCancelled {
-                    throw CancellationError()
-                }
-
-                guard ModelCatalogService.hasModelComponents(at: modelFolder) else {
-                    throw CocoaError(.fileReadCorruptFile)
-                }
+                try Task.checkCancellation()
                 let actualSize = ModelCatalogService.folderSize(url: modelFolder)
                 try Task.checkCancellation()
 
@@ -2534,23 +2544,13 @@ class ContentViewModel: ObservableObject {
 
             } catch is CancellationError {
                 print("Model download cancelled: \(model)")
-                let ownsOperation = await MainActor.run { [weak self] in
-                    self?.modelDownloadOperationIDs[model] == operationID
-                }
-                if ownsOperation && canRemovePartial {
-                    Self.cleanupPartialDownload(model, localModelPath: localModelPath)
-                }
+
                 await MainActor.run { [weak self] in
                     self?.finishModelDownloadCancellation(model, operationID: operationID)
                 }
             } catch {
                 print("Model download failed: \(error.localizedDescription)")
-                let ownsOperation = await MainActor.run { [weak self] in
-                    self?.modelDownloadOperationIDs[model] == operationID
-                }
-                if ownsOperation && canRemovePartial {
-                    Self.cleanupPartialDownload(model, localModelPath: localModelPath)
-                }
+
                 await MainActor.run { [weak self] in
                     guard let self else { return }
                     if self.modelManagementState.cancellingModels.contains(model) {
@@ -2639,29 +2639,6 @@ class ContentViewModel: ObservableObject {
         showUserMessage(.error, title: "Download Failed", detail: message)
         startNextQueuedDownloadIfPossible()
         updateDownloadActivityState()
-    }
-
-    private nonisolated static func cleanupPartialDownload(
-        _ model: String,
-        localModelPath: String
-    ) {
-        // 부분적으로 다운로드된 파일 삭제
-        guard let modelFolder = try? ModelCatalogService.modelFolderURL(
-            for: model,
-            in: localModelPath
-        ) else {
-            print("Skipped partial download cleanup for unsafe model name: \(model)")
-            return
-        }
-
-        if FileManager.default.fileExists(atPath: modelFolder.path) {
-            do {
-                try FileManager.default.removeItem(at: modelFolder)
-                print("Partial download file deleted: \(model)")
-            } catch {
-                print("Failed to delete partial download file: \(error.localizedDescription)")
-            }
-        }
     }
 
     /// 다운로드 취소
@@ -2997,6 +2974,7 @@ class ContentViewModel: ObservableObject {
             }
 
             // 파일 URL 저장
+            activeSourceAudioAccess = importedAudio.movie
             audioState.importedAudioURL = importedAudio.localURL
             audioState.sourceAudioURL = importedAudio.sourceURL
             audioState.sourceAudioBookmarkData = importedAudio.sourceBookmarkData
@@ -3208,46 +3186,46 @@ class ContentViewModel: ObservableObject {
     func transcribeCurrentFile(path: String) async throws {
         let transcription = try await recognizeFile(path: path)
         try Task.checkCancellation()
-        if isBatchTranscribing, transcription?.segments.contains(where: {
+        transcriptionState.currentText = ""
+        guard let transcription, transcription.segments.contains(where: {
             $0.text.contains { !$0.isWhitespace }
-        }) != true {
-            transcriptionState.currentText = ""
-            showUserMessage(.warning, title: "Batch Stopped", detail: "No subtitles are ready.")
+        }) else {
+            uiState.isTranscribingView = false
+            transcriptionState.currentChunks = [:]
+            showUserMessage(
+                .warning, title: isBatchTranscribing ? "Batch Stopped" : "No subtitles are ready.",
+                detail: "No speech detected. Check the audio and language, then try again."
+            )
             return
         }
-        let shouldRunSpeakerDiarization = enableSpeakerDiarization &&
-            isSpeakerDiarizationAvailable &&
-            (transcription?.segments.isEmpty == false)
-
-        transcriptionState.currentText = ""
+        let shouldRunSpeakerDiarization = enableSpeakerDiarization && isSpeakerDiarizationAvailable
         transcriptionResult = transcription
-        if let segments = transcription?.segments {
-            transcriptionState.tokensPerSecond = transcription?.timings.tokensPerSecond ?? 0
-            transcriptionState.effectiveRealTimeFactor = transcription?.timings.realTimeFactor ?? 0
-            transcriptionState.effectiveSpeedFactor = transcription?.timings.speedFactor ?? 0
-            transcriptionState
-                .currentEncodingLoops = Int(transcription?.timings.totalEncodingRuns ?? 0)
-            transcriptionState.firstTokenTime = transcription?.timings.firstTokenTime ?? 0
-            transcriptionState.modelLoadingTime = transcription?.timings.modelLoading ?? 0
-            transcriptionState.pipelineStart = transcription?.timings.pipelineStart ?? 0
-            transcriptionState.currentLag = transcription?.timings.decodingLoop ?? 0
-            transcriptionState.confirmedSegments = segments
-            transcriptionState.speakerAssignments = Array(repeating: nil, count: segments.count)
-            transcriptionState.speakerNames = [:]
-            transcriptionState.speakerDiarization = SpeakerDiarizationState()
-            transcriptionState.speakerAnalysis = nil
-            speakerReanalysisBackup = nil
-            uiState.isSubtitleEditing = false
-            refreshSubtitleQualityIssues()
-            if !isBatchTranscribing {
-                showUserMessage(
-                    .success,
-                    title: "Transcription Complete",
-                    detail: "\(segments.count) segments are ready to edit and export."
-                )
-            }
-            audioState.isTranscribing = false
+        let segments = transcription.segments
+        transcriptionState.tokensPerSecond = transcription.timings.tokensPerSecond
+        transcriptionState.effectiveRealTimeFactor = transcription.timings.realTimeFactor
+        transcriptionState.effectiveSpeedFactor = transcription.timings.speedFactor
+        transcriptionState
+            .currentEncodingLoops = Int(transcription.timings.totalEncodingRuns)
+        transcriptionState.firstTokenTime = transcription.timings.firstTokenTime
+        transcriptionState.modelLoadingTime = transcription.timings.modelLoading
+        transcriptionState.pipelineStart = transcription.timings.pipelineStart
+        transcriptionState.currentLag = transcription.timings.decodingLoop
+        transcriptionState.confirmedSegments = segments
+        transcriptionState.speakerAssignments = Array(repeating: nil, count: segments.count)
+        transcriptionState.speakerNames = [:]
+        transcriptionState.speakerDiarization = SpeakerDiarizationState()
+        transcriptionState.speakerAnalysis = nil
+        speakerReanalysisBackup = nil
+        uiState.isSubtitleEditing = false
+        refreshSubtitleQualityIssues()
+        if !isBatchTranscribing {
+            showUserMessage(
+                .success,
+                title: "Transcription Complete",
+                detail: "\(segments.count) segments are ready to edit and export."
+            )
         }
+        audioState.isTranscribing = false
 
         try Task.checkCancellation()
         if shouldRunSpeakerDiarization {
@@ -3393,7 +3371,7 @@ class ContentViewModel: ObservableObject {
         let before = makeSubtitleEditSnapshot(speakerStatus: previousStatus)
         let hadPreviousResult = hasSpeakerReviewContext
         registerSubtitleUndo(speakerStatus: previousStatus)
-        let speakerCount = Set(timelineSegments.map(\.speakerID)).count
+        let speakerCount = Set(timelineSegments.lazy.map(\.speakerID)).count
         transcriptionState.speakerAssignments = assignments
         transcriptionState.speakerNames = names
         transcriptionState.speakerAnalysis = SpeakerAnalysisRecord(
@@ -3408,7 +3386,7 @@ class ContentViewModel: ObservableObject {
         speakerReanalysisBackup = hadPreviousResult ? (before, makeSubtitleEditSnapshot()) : nil
         refreshSubtitleQualityIssues()
 
-        let assignedCount = assignments.compactMap { $0 }.count
+        let assignedCount = assignments.count { $0 != nil }
         showUserMessage(
             speakerCount > 0 ? .success : .warning,
             title: speakerCount > 0 ? "Speakers Ready" : "No Speakers Detected",
@@ -3529,13 +3507,14 @@ class ContentViewModel: ObservableObject {
 
         var issues: [SubtitleQualityIssue] = []
         var defaultNameSpeakerIDs: Set<Int> = []
+        let segments = transcriptionState.confirmedSegments
+        let mixedIndices = transcriptionState.speakerAnalysis.map {
+            SpeakerAssignmentMapper.mixedSpeakerSegmentIndices(for: segments, from: $0.timeline)
+        } ?? IndexSet()
 
-        for index in transcriptionState.confirmedSegments.indices {
-            let segment = transcriptionState.confirmedSegments[index]
-            let trimmedText = segment.text.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !trimmedText.isEmpty else { continue }
-            if let timeline = transcriptionState.speakerAnalysis?.timeline,
-               SpeakerAssignmentMapper.speakerIDsNeedingReview(for: segment, from: timeline).count > 1 {
+        for index in segments.indices {
+            guard segments[index].text.contains(where: { !$0.isWhitespace }) else { continue }
+            if mixedIndices.contains(index) {
                 issues.append(.init(
                     segmentIndex: index,
                     severity: .warning,
@@ -4276,18 +4255,93 @@ class ContentViewModel: ObservableObject {
         return assignments + Array(repeating: nil, count: count - assignments.count)
     }
 
+    func canRetranscribeCue(at index: Int) -> Bool {
+        guard canPlayImportedAudio, canChangeModel, engine != nil, !isExporting,
+              activeAudioImportID == nil, projectMovieTask == nil, cueRevision == nil,
+              transcriptionResult != nil, transcriptionState.confirmedSegments.indices.contains(index) else { return false }
+        let cue = transcriptionState.confirmedSegments[index]
+        return cue.start >= 0 && cue.end.isFinite && cue.end > cue.start &&
+            (audioState.totalDuration == 0 || Double(cue.start) < audioState.totalDuration)
+    }
+
+    @discardableResult
+    func retranscribeCue(at index: Int) -> Task<Void, Never>? {
+        guard canRetranscribeCue(at: index), let source = audioState.importedAudioURL,
+              let documentID = transcriptionResult?.documentID, let engine else { return nil }
+        let selection = CueRevision(documentID: documentID, source: source, index: index,
+                                    original: transcriptionState.confirmedSegments[index])
+        pauseImportedAudio()
+        cueRevision = selection
+        // Share the engine lease with full-file recognition. A cancelled decoder must finish
+        // before another job may unload the model, even when its sheet has already closed.
+        let task = Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.transcribeTask = nil
+                self.loadPendingModelIfReady()
+            }
+            let outcome: CueRevision.Outcome
+            do {
+                outcome = try await selection.recognize { samples in
+                    let request = self.recognitionRequest(
+                        input: .clip(samples), duration: Double(samples.count) / Double(AudioWindowReader.sampleRate),
+                        keepAlignment: selection.original.words != nil
+                    )
+                    return try await engine.transcribe(request, progress: Progress(totalUnitCount: 0)) { _ in }
+                }
+            } catch {
+                outcome = .failed
+            }
+            guard self.cueRevision?.id == selection.id else { return }
+            guard !Task.isCancelled, selection.isCurrent(in: self) else {
+                self.cueRevision = nil
+                return
+            }
+            self.cueRevision?.outcome = outcome
+        }
+        transcribeTask = task
+        return task
+    }
+
+    func cancelCueRevision() {
+        guard cueRevision != nil else { return }
+        transcribeTask?.cancel()
+        cueRevision = nil
+    }
+
+    @discardableResult
+    func applyCueRevision(_ revision: CueRevision) -> Bool {
+        guard let current = cueRevision, current.id == revision.id, current.isCurrent(in: self),
+              case let .proposed(cue) = current.outcome, !isTranscriptionBusy, !isBatchTranscribing,
+              !isSpeakerDiarizationBusy, !isExporting else { return false }
+        replaceSubtitleText(at: current.index, with: cue)
+        transcriptionResult?.text = transcriptionState.confirmedSegments.lazy.map(\.text).joined(separator: " ")
+        uiState.focusedSubtitleSegmentIndex = current.index
+        cueRevision = nil
+        return true
+    }
+
+    private func recognitionRequest(
+        input: RecognitionInput, duration: TimeInterval, keepAlignment: Bool = false
+    ) -> RecognitionRequest {
+        RecognitionRequest(
+            input: input, duration: duration,
+            language: isAutoLanguageEnable ? nil : SpeechModels.languages[selectedLanguage] ?? "en",
+            translate: selectedTask == "translate" && supportsTranslation, alignWords: keepAlignment || needsWordAlignment,
+            temperature: Float(temperatureStart), fallbackCount: Int(fallbackCount), sampleLength: sampleLength,
+            promptPrefill: enablePromptPrefill, includeSpecialTokens: enableSpecialCharacters,
+            workers: Int(concurrentWorkerCount), chunking: chunkingStrategy
+        )
+    }
+
     func recognizeFile(path: String) async throws -> Transcript? {
         guard let engine else { throw EngineLoadFailure("Transcription model is not loaded.") }
         let progress = Progress(totalUnitCount: 0)
         transcriptionProgress = progress
         defer { transcriptionProgress = nil }
-        let request = RecognitionRequest(
-            path: path, start: transcriptionState.lastConfirmedSegmentEndSeconds, duration: audioState.totalDuration,
-            language: isAutoLanguageEnable ? nil : SpeechModels.languages[selectedLanguage] ?? "en",
-            translate: selectedTask == "translate" && supportsTranslation, alignWords: needsWordAlignment,
-            temperature: Float(temperatureStart), fallbackCount: Int(fallbackCount), sampleLength: sampleLength,
-            promptPrefill: enablePromptPrefill, includeSpecialTokens: enableSpecialCharacters,
-            workers: Int(concurrentWorkerCount), chunking: chunkingStrategy
+        let request = recognitionRequest(
+            input: .file(path: path, start: transcriptionState.lastConfirmedSegmentEndSeconds),
+            duration: audioState.totalDuration
         )
         return try await engine.transcribe(request, progress: progress, preview: makeDecodingCallback())
     }
@@ -4456,6 +4510,9 @@ class ContentViewModel: ObservableObject {
     }
 
     func pauseImportedAudio() {
+        if let player = audioPlayer, player.isPlaying {
+            audioPlaybackState.currentPlayerTime = player.currentTime
+        }
         playbackSegmentEnd = nil
         if repeatingSegment != nil { repeatingSegment = nil }
         audioPlayer?.pause()
@@ -4761,7 +4818,7 @@ class ContentViewModel: ObservableObject {
 
     var canExportTranscription: Bool {
         transcriptionResult != nil && !transcriptionState.confirmedSegments.isEmpty &&
-            !isExporting && !audioState.isTranscribing && !isBatchTranscribing &&
+            !isExporting && !isTranscriptionBusy && cueRevision == nil && !audioState.isTranscribing && !isBatchTranscribing &&
             !isSpeakerDiarizationBusy && !transcriptionState.speakerDiarization.isRunning
     }
 
@@ -4856,7 +4913,10 @@ class ContentViewModel: ObservableObject {
             write = exporter
         } else {
             if exportDraft == nil { exportDraft = storedExportOptions }
-            guard let url = await SubtitleSavePanel(viewModel: self).destination(defaultFileName: name) else { return }
+            let savePanel = SubtitleSavePanel(viewModel: self)
+            // AppKit holds the delegate weakly while its sheet is suspended.
+            defer { withExtendedLifetime(savePanel) {} }
+            guard let url = await savePanel.destination(defaultFileName: name) else { return }
             let options = exportOptions
             write = { snapshot, _, _ in
                 await ExportService.exportTranscriptionResult(result: snapshot, to: url, options: options)
@@ -4991,6 +5051,9 @@ class ContentViewModel: ObservableObject {
         }
 
         modelCatalogTask?.cancel()
+        remoteModelSizeTask?.cancel()
+        remoteModelSizeTask = nil
+        modelManagementState.isRemoteModelSizeLoading = false
         modelManagementState.catalogLoadState = .loadingLocal
         modelManagementState.hasModelLoadError = false
         modelManagementState.modelLoadError = nil
@@ -4999,14 +5062,11 @@ class ContentViewModel: ObservableObject {
         let activeRepoName = repoName
 
         modelCatalogTask = Task { [weak self] in
-            guard let self else { return }
-
             do {
-                let localSnapshot = try await Task.detached {
+                let localSnapshot = try await CancellableAudioWork.run(priority: .utility) {
                     try ModelCatalogService.loadLocalModelFolders(modelStorage: modelStorage)
-            }.value
-
-                guard !Task.isCancelled else { return }
+                }
+                guard let self, !Task.isCancelled else { return }
 
                 let localFolders = ModelCatalogService.orderedLocalModelFolders(
                     localSnapshot.folders,
@@ -5025,12 +5085,13 @@ class ContentViewModel: ObservableObject {
                     self.modelManagementState.modelSizeSources[folder.name] = .local
                 }
 
-                self.modelManagementState.availableModels = self.mergedModelList(
+                self.modelManagementState.availableModels = ModelCatalogService.mergedModelList(
                     localModels: localNames,
                     remoteModels: self.modelManagementState.availableModels
                 )
                 self.refreshSpeakerDiarizationModelState()
             } catch {
+                guard let self, !Task.isCancelled else { return }
                 self.modelManagementState.catalogLoadState = .failed(error.localizedDescription)
                 self.modelManagementState.hasModelLoadError = true
                 self.modelManagementState.modelLoadError = error.localizedDescription
@@ -5039,26 +5100,27 @@ class ContentViewModel: ObservableObject {
 
 #if DEBUG
             guard !Self.isUITesting else {
-                self.modelManagementState.catalogLoadState = .ready
+                self?.modelManagementState.catalogLoadState = .ready
                 return
             }
 #endif
 
-            self.modelManagementState.catalogLoadState = .loadingRemote
-            let cachedSizes = forceRefresh ? [:] :
-                ModelCatalogService.cachedRemoteSizes(repoName: activeRepoName)
+            self?.modelManagementState.catalogLoadState = .loadingRemote
+            let cachedSizes = ModelCatalogService.cachedRemoteSizes(repoName: activeRepoName)
 
             let modelSupport = await SpeechModels.remoteModels()
-            guard !Task.isCancelled else { return }
+            guard let self, !Task.isCancelled else { return }
 
             self.modelManagementState.disabledModels = modelSupport.disabled
             self.applyRemoteModels(
                 modelSupport.supported,
                 cachedSizes: cachedSizes,
-                forceRemoteSizeRefresh: forceRefresh
+                forceRemoteSizeRefresh: forceRefresh && modelSupport.shouldRefreshSizes
             )
             self.modelManagementState.catalogLoadState = .ready
-            self.refreshRemoteModelSizes(for: modelSupport.supported, repoName: activeRepoName)
+            if modelSupport.shouldRefreshSizes {
+                self.refreshRemoteModelSizes(for: modelSupport.supported, repoName: activeRepoName)
+            }
         }
     }
 
@@ -5067,7 +5129,7 @@ class ContentViewModel: ObservableObject {
         cachedSizes: [String: Int64],
         forceRemoteSizeRefresh: Bool
     ) {
-        modelManagementState.availableModels = mergedModelList(
+        modelManagementState.availableModels = ModelCatalogService.mergedModelList(
             localModels: modelManagementState.localModels,
             remoteModels: remoteModels
         )
@@ -5107,7 +5169,8 @@ class ContentViewModel: ObservableObject {
                 maxConcurrentRequests: 3
             ) { [weak self] model, result in
                 await MainActor.run { [weak self] in
-                    guard let self else { return }
+                    guard let self, !Task.isCancelled,
+                          !self.modelManagementState.localModels.contains(model) else { return }
                     switch result {
                     case let .success(size) where size > 0:
                         self.modelManagementState.modelSizes[model] = size
@@ -5138,15 +5201,4 @@ class ContentViewModel: ObservableObject {
         }
     }
 
-    private func mergedModelList(localModels: [String], remoteModels: [String]) -> [String] {
-        var seenModels: Set<String> = []
-        #if arch(arm64)
-        let additional = [NanoModelStore.id]
-        #else
-        let additional: [String] = []
-        #endif
-        return (localModels + additional + remoteModels).filter { model in
-            seenModels.insert(model).inserted
-        }
-    }
 }

@@ -21,12 +21,23 @@ public enum RecognitionTimeline {
         }
         for index in cues.indices {
             if cues[index].end > duration { cues[index].end = duration }
-            guard var words = cues[index].words, words.contains(where: {
-                $0.start >= duration || $0.end > duration
-            }) else { continue }
-            words.removeAll { $0.start >= duration }
-            for position in words.indices where words[position].end > duration {
-                words[position].end = duration
+            guard var words = cues[index].words else { continue }
+            if words.contains(where: { $0.start >= duration }) { words.removeAll { $0.start >= duration } }
+            // Decoder alignment may extend past the timestamp tokens. Clip to
+            // the parent, never move a word into the next caption or give an
+            // unsupported fragment an invented duration. Fall back to cue text.
+            var previous = cues[index].start
+            for position in words.indices {
+                let word = words[position]
+                let start = max(previous, word.start)
+                let end = min(cues[index].end, word.end)
+                guard word.start.isFinite, word.end.isFinite, end > start else {
+                    words = []
+                    break
+                }
+                if start != word.start { words[position].start = start }
+                if end != word.end { words[position].end = end }
+                previous = end
             }
             cues[index].words = words.isEmpty ? nil : words
         }

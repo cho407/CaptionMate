@@ -774,17 +774,19 @@ class ModelManagementState: ObservableObject {
         speakerDiarizationModelNeedsUpdate = modelIsValidAfterFailure && updateIsRequired
     }
 
-    /// Keep variant IDs in model management, not beside the actual download size.
-    func downloadSummary(for model: String) -> String {
-        let name: String
-        if model.hasPrefix("openai_whisper-"), let family = model.split(separator: "_").dropFirst().first {
-            name = family.replacingOccurrences(of: "whisper-", with: "Whisper ")
-                .replacingOccurrences(of: "large-v3-v20240930", with: "Large v3 Turbo")
-        } else {
-            name = displayName(for: model)
+    /// Keep the same name from the recommendation through the download.
+    /// Variant identifiers and optimization suffixes belong in model management.
+    func familyName(for model: String) -> String {
+        guard model.hasPrefix("openai_whisper-"), let family = model.split(separator: "_").dropFirst().first else {
+            return displayName(for: model)
         }
+        return family.replacingOccurrences(of: "whisper-", with: "Whisper ")
+            .replacingOccurrences(of: "large-v3-v20240930", with: "Large v3 Turbo")
+    }
+
+    func downloadSummary(for model: String) -> String {
         let size = ByteCountFormatter.string(fromByteCount: downloadDisplaySize(for: model), countStyle: .file)
-        return "\(name) · \(size)"
+        return "\(familyName(for: model)) · \(size)"
     }
 
     func displayName(for model: String) -> String {

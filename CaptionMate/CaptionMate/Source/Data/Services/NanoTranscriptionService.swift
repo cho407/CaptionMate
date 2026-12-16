@@ -16,6 +16,7 @@
 
 import CaptionMateKit
 import Foundation
+import NaturalLanguage
 
 final class NanoTranscriptionService: TranscriptionEngine {
     private var engine: NanoEngine?
@@ -25,6 +26,21 @@ final class NanoTranscriptionService: TranscriptionEngine {
     let isMultilingual = true
     let supportsTranslation = false
     var tokenLimit: Int? { nil }
+
+    /// Nano's automatic prompt emits no language token. Infer metadata only
+    /// from a substantial transcript; never steer the decoder with a guess.
+    static func inferredLanguage(in text: String) -> String {
+        let sample = text.prefix(2048)
+        guard sample.unicodeScalars.lazy.filter({ CharacterSet.letters.contains($0) }).prefix(10).count == 10 else {
+            return "und"
+        }
+        let recognizer = NLLanguageRecognizer()
+        recognizer.processString(String(sample))
+        guard let (language, confidence) = recognizer.languageHypotheses(withMaximum: 1).first,
+              confidence >= 0.8 else { return "und" }
+        let code = language.rawValue.split(separator: "-").first.map(String.init) ?? "und"
+        return NanoModelStore.languages.contains(code) ? code : "und"
+    }
 
     static func load(from directory: URL) async throws -> Self {
         do {
@@ -48,7 +64,7 @@ final class NanoTranscriptionService: TranscriptionEngine {
         var segments: [CaptionSegment] = []
         var timings = TranscriptTimings()
         timings.pipelineStart = CFAbsoluteTimeGetCurrent()
-        let count = try await AudioWindowReader.forEach(path: request.path, start: request.start) { samples, offset in
+        func decode(_ samples: [Float], offset: Int) async throws {
             let cues = try await engine.transcribe(samples: samples, language: language)
             try Task.checkCancellation()
             let base = Float(offset) / 16_000
@@ -66,11 +82,20 @@ final class NanoTranscriptionService: TranscriptionEngine {
             if !cues.isEmpty { preview(.init(text: cues.map(\.text).joined(separator: " "), window: 0, fallbacks: 0)) }
             progress.completedUnitCount = min(progress.totalUnitCount - 1, Int64(offset + samples.count))
         }
+        let count: Int
+        switch request.input {
+        case let .file(path, start):
+            count = try await AudioWindowReader.forEach(path: path, start: start, process: decode)
+        case let .clip(samples):
+            try await decode(samples, offset: 0)
+            count = samples.count
+        }
         try Task.checkCancellation()
         progress.completedUnitCount = progress.totalUnitCount
+        let text = segments.lazy.map(\.text).joined(separator: " ")
+        let source = language ?? Self.inferredLanguage(in: text)
         timings.fullPipeline = CFAbsoluteTimeGetCurrent() - timings.pipelineStart
         timings.inputAudioSeconds = Double(count) / 16_000
-        return Transcript(text: segments.map(\.text).joined(separator: " "), segments: segments,
-                                   language: language ?? "und", timings: timings)
+        return Transcript(text: text, segments: segments, language: source, timings: timings)
     }
 }

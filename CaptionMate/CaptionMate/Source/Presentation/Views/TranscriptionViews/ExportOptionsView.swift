@@ -66,6 +66,7 @@ final class SubtitleSavePanel: NSObject, NSOpenSavePanelDelegate {
             viewModel?.focusSubtitleIssue(issue)
         })
         .environment(\.locale, Locale(identifier: viewModel.appLanguage))
+        .environment(\.layoutDirection, viewModel.appLanguage == "ar" ? .rightToLeft : .leftToRight)
         .preferredColorScheme(viewModel.appTheme.colorScheme)
         .frame(width: 392)
         .fixedSize(horizontal: false, vertical: true)

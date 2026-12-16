@@ -62,7 +62,8 @@ CaptionMate follows the MVVM (Model-View-ViewModel) pattern:
 
 - **SwiftUI**: Modern declarative UI framework
 - **CaptionMateKit**: SDK-independent transcripts, Core ML acoustic inference, standalone Cohere Nano transcription, media bounds and playback lookup
-- **WhisperKit**: OpenAI Whisper model discovery, tokenization, decoding, alignment and the shared audio reader's resampling and VAD
+- **AVFoundation and Accelerate**: Streaming input, mono mixing, energy-based voice activity and 16 kHz clip extraction shared by the recognition engines
+- **WhisperKit**: OpenAI Whisper model discovery, tokenization, decoding and alignment; the adapter translates its detector settings or delegates to a custom detector
 - **Combine**: Reactive programming framework
 - **SwiftFormat**: Automated code formatting
 
@@ -73,8 +74,17 @@ The project includes both unit tests and UI tests:
 - **Unit Tests**: Business logic and data processing
 - **UI Tests**: User interface interactions and workflows
 
+For the real, offline speaker test set `CAPTIONMATE_RUN_SPEAKER_DIARIZATION_SMOKE=1`
+and `CAPTIONMATE_SPEAKER_SMOKE_AUDIO_PATH` to a local audio fixture. Set
+`CAPTIONMATE_SPEAKER_SMOKE_MODEL_PATH` to a verified model folder to keep the run
+independent of the installed app. Without that override it uses the installed speaker model.
+
 Run tests with `Command + U` in Xcode. The shared `CaptionMate` scheme contains
 unit tests; use the separate shared `CaptionMateUITests` scheme for UI tests.
+
+Run `bash scripts/check_document_pipeline.sh` on macOS to exercise the actual editor,
+project save and recovery, and all six export writers without resolving or
+linking a recognition SDK.
 
 For command-line verification, select the full Xcode developer directory rather
 than Command Line Tools and write result bundles outside the repository:
@@ -156,6 +166,10 @@ ASR or diarization accuracy test; use real cached models for runtime smoke check
 - JSON exchanges must work in both directions with the existing decoder,
   including absent seek offsets, word probabilities and token scores.
   Run `BatchTests` for the engine swap and JSON compatibility cases.
+- Retranscribe just the active caption using the linked audio. Check preview,
+  replacement, Undo, cancellation, and stale results after edits or document
+  changes. The interval and speaker must not move. A replacement with different
+  text must not inherit stale word or token alignments.
 
 - Recovery sidecars use schema version 2 and preserve optional word timings and
   an optional acoustic speaker-analysis record (timeline and requested count).
@@ -179,9 +193,17 @@ ASR or diarization accuracy test; use real cached models for runtime smoke check
 - Export must not collapse co-starting captions to zero duration. Preserve their
   positive spans and keep overlap review warnings. FCPXML sequences must cover
   the furthest retained cue end, not just the final start-sorted cue.
+  Check 23.976, 29.97 and 59.94 on the rational frame grid, including whole
+  seconds. Confirm overlaps are connected titles on separate lanes. SRT and
+  WebVTT round to the nearest millisecond, carrying across seconds and hours.
 - Open audio, a movie with sound, and a silent movie. A failed import or relink
   must preserve existing work. Reopening a saved movie must use the original
   reference and must not mark an unchanged transcript dirty.
+  Check muted video preview against the audio playhead while scrubbing,
+  changing playback speed, looping and editing a caption. Hide the preview
+  and verify audio-only editing still works in a narrow window.
+  A silent recording must leave the selected media ready for another attempt,
+  not report a successful empty transcript or open a blank editor.
 - For a batch, verify that each completed file becomes a separate saved project.
   A failed save must leave its transcript available and must not start the next file.
 - Finish Editing returns to reading without saving. Restore an interrupted draft
@@ -229,6 +251,10 @@ ASR or diarization accuracy test; use real cached models for runtime smoke check
 - Decoder previews must not stop unfinished windows on provisional log probability
   or rolling token compression. Let WhisperKit apply its completed-window quality
   thresholds and temperature fallback; cancellation remains task-based.
+- Benchmark language detection on the decoded source, not translated text. Use
+  speech, digital silence, instrumental and mixed tracks, and isolated replies.
+  Only sparse cues should enter the on-device music check; keep the transcript
+  if the classifier fails or finds potential speech or singing.
 - Repeated speech can trigger compression/no-speech decisions in the SDK itself.
   Use it for lifecycle stress, not as an accuracy baseline, and do not disable
   quality thresholds merely to pass that fixture. Nonrepeating speech smoke
@@ -240,8 +266,10 @@ ASR or diarization accuracy test; use real cached models for runtime smoke check
   candidates remain visible independently of the export-speaker-label preference.
   Review filters lead to the original cue, with timestamp and range playback.
 - Mixed candidates require accumulated acoustic activity from at least two IDs
-  (each at least 0.25 seconds or 10% of the cue, whichever is greater). These are
-  review heuristics, not calibrated confidence, proven overlap, or speaker accuracy.
+  (at least 0.25 seconds and 10% of the relevant span). With reliable word timing,
+  ignore leading and trailing padding. Check both the spoken duration and activity
+  between the first and last words so a pause doesn't hide a short reply.
+  This is a review hint, not a confidence score or proof of simultaneous speech.
 - Acoustic boundary splitting requires matching, ordered, positive word timings
   and unambiguous acoustic coverage. Reject stale text, ambiguous words, and
   intervening unaligned turns rather than estimating timings or identities.
@@ -270,6 +298,7 @@ ASR or diarization accuracy test; use real cached models for runtime smoke check
 
 GitHub Actions:
 - Builds the app and runs unit tests.
+- Exercises SDK-free editing, save/recovery and all six export formats.
 - Runs the shared UI-test scheme as a required step.
 - Rejects zero-test, all-skipped, and failed result bundles.
 - Preserves `xcodebuild` failures through log pipelines with `pipefail`.
@@ -298,10 +327,10 @@ See `.github/workflows/Caption-Mate.yml` for details.
   ID/path traversal validation and existing project JSON limits still apply.
 - Use real local speech/model execution for memory and cancellation measurements,
   not source-string assertions about `Task`, captures, or SDK calls.
-- Argmax 1.1.1 incremental loading rejects non-empty `clipTimestamps`, including
-  the app's file-relative seek options. Keep the array path until seek/resume
-  compatibility and the memory/throughput tradeoff justify a cutover. Do not
-  silently discard seek options to make incremental loading succeed.
+- Long files with the default VAD option use the shared reader. Preserve file-relative
+  seek offsets, resampling at block boundaries and the final short read. Disable VAD
+  only for deliberate comparisons: the whole-file path can require substantially
+  more memory. Do not drop clip ranges to enable an SDK streaming mode.
 
 Build the production archive without the test-app suffix or CI signing overrides:
 

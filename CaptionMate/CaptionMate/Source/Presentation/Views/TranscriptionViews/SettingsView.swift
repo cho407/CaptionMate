@@ -46,6 +46,7 @@ struct SettingsView: View {
     @ObservedObject var viewModel: ContentViewModel
     @Environment(\.dismiss) private var dismiss
     @State private var showExpertOptions = false
+    @State private var showPerformance = false
     @State private var showDictionary = false
 
     private var tokenLimit: Int {
@@ -89,6 +90,7 @@ struct SettingsView: View {
                                     infoKey: "info.word_timestamps"
                                 ) {
                                     Toggle("Word Timestamps", isOn: $viewModel.collectWordTimings).labelsHidden()
+                                        .accessibilityIdentifier("settings.wordTiming")
                                 }
                                 SettingRow(title: "Show Decoder Preview", infoKey: "info.show_decoder_preview") {
                                     Toggle("Show Decoder Preview", isOn: $viewModel.enableDecoderPreview).labelsHidden()
@@ -118,6 +120,7 @@ struct SettingsView: View {
                                 } label: {
                                     Label("decoding_quality", systemImage: "slider.horizontal.3")
                                 }
+                                .accessibilityIdentifier("settings.decodingDisclosure")
 
                                 GroupBox {
                                     VStack(spacing: 12) {
@@ -139,7 +142,11 @@ struct SettingsView: View {
                                     }
                                     .padding(8)
                                 } label: {
-                                    Label("performance", systemImage: "speedometer")
+                                    Button { showPerformance.toggle() } label: {
+                                        Label("performance", systemImage: "speedometer")
+                                    }
+                                    .buttonStyle(.plain)
+                                    .accessibilityIdentifier("settings.performanceDisclosure")
                                 }
 
                                 ComputeUnitsView(viewModel: viewModel)
@@ -166,7 +173,7 @@ struct SettingsView: View {
                 .padding(16)
             }
         }
-        .frame(width: 520, height: showExpertOptions ? 560 : 240)
+        .frame(width: 520, height: showExpertOptions ? 452 : 240)
         .onAppear {
             viewModel.sampleLength = min(max(viewModel.sampleLength, 1), tokenLimit)
             viewModel.concurrentWorkerCount = min(max(viewModel.concurrentWorkerCount, 1), 8)

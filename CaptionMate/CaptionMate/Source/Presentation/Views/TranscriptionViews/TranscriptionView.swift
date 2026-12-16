@@ -35,8 +35,15 @@ struct TranscriptionView: View {
     @State private var pendingTextFocus: Int?
     @State private var saveAfterReview = false
     @FocusState private var searchFocused: Bool
+    @State private var showFind = false
+    @State private var showMovie = true
+    @State private var showDictionary = false
 
     private var segments: [CaptionSegment] { viewModel.transcriptionState.confirmedSegments }
+
+    private var reviewing: Bool {
+        viewModel.uiState.showSubtitleReview && !viewModel.uiState.subtitleReviewIsForExport
+    }
 
     private var exportPresented: Binding<Bool> {
         Binding(
@@ -56,7 +63,9 @@ struct TranscriptionView: View {
         follow = false
         pendingTextFocus = index
         viewModel.beginSubtitleEditing(at: index)
-        if viewModel.repeatingSegment != nil { viewModel.selectSubtitle(at: index) }
+        if viewModel.repeatingSegment != nil || (viewModel.previewMovie != nil && !viewModel.audioState.isPlaying) {
+            viewModel.selectSubtitle(at: index)
+        }
     }
 
     private func cueStep(_ offset: Int) -> some View {
@@ -78,6 +87,105 @@ struct TranscriptionView: View {
         .accessibilityIdentifier(offset < 0 ? "transcription.previousCue" : "transcription.nextCue")
     }
 
+    @ViewBuilder private var editingToolbar: some View {
+        HStack(spacing: 8) {
+            ControlGroup {
+                cueStep(-1)
+                cueStep(1)
+            }
+            .fixedSize()
+            let index = viewModel.uiState.focusedSubtitleSegmentIndex ?? 0
+            Text(verbatim: "\(index + 1) / \(segments.count)")
+                .font(.caption.monospacedDigit())
+                .foregroundStyle(.secondary)
+            Spacer(minLength: 4)
+            if viewModel.canPlayImportedAudio {
+                Button {
+                    guard NSApp.keyWindow?.makeFirstResponder(nil) != false else { return }
+                    viewModel.retranscribeCue(at: index)
+                } label: {
+                    let action = Label("Retranscribe Caption", systemImage: "waveform.badge.magnifyingglass")
+                    ViewThatFits(in: .horizontal) {
+                        action.fixedSize()
+                        action.labelStyle(.iconOnly)
+                    }
+                }
+                .disabled(!viewModel.canRetranscribeCue(at: index))
+                .keyboardShortcut("r", modifiers: [.option, .command])
+                .help(viewModel.engine == nil ? Text("Select a model or download one in Manage Models.") : Text("Retranscribe Caption"))
+                .accessibilityIdentifier("transcription.retranscribeCue")
+            }
+            Button { showDictionary = true } label: {
+                Label("Correction Dictionary", systemImage: "character.book.closed").labelStyle(.iconOnly)
+            }
+            .help("Correction Dictionary")
+            .sheet(isPresented: $showDictionary) { CaptionDictionaryView(viewModel: viewModel) }
+            if viewModel.enableSpeakerDiarization || viewModel.hasSpeakerReviewContext {
+                Button { showSpeakers.toggle() } label: {
+                    Label("Speakers", systemImage: "person.2")
+                        .labelStyle(.iconOnly)
+                }
+                .help("Speakers")
+                .accessibilityIdentifier("speakerEditor.container")
+                .popover(isPresented: $showSpeakers) {
+                    ScrollView { SpeakerNameEditorView(viewModel: viewModel) }
+                        .frame(width: 500, height: 280)
+                }
+            }
+        }
+        .padding(.horizontal, 16)
+        .padding(.bottom, 4)
+        if showFind {
+            SubtitleSearchReplaceBar(viewModel: viewModel, searchFocused: $searchFocused) {
+                showFind = false
+                pendingTextFocus = viewModel.uiState.focusedSubtitleSegmentIndex ?? 0
+            }
+            .padding(.horizontal, 16)
+            .padding(.bottom, 4)
+        }
+    }
+
+    private var workspace: some View {
+        GeometryReader { geometry in
+            let wide = geometry.size.width >= 760
+            let layout = wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+            layout {
+                let sideBySide = geometry.size.width >= 840
+                let workspace = sideBySide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
+                workspace {
+                    if showMovie, !reviewing, let movie = viewModel.previewMovie, !segments.isEmpty {
+                        MoviePreview(
+                            source: movie, clock: viewModel.audioPlaybackState,
+                            rate: viewModel.audioState.isPlaying ? viewModel.playbackRates[viewModel.currentPlaybackRateIndex] : 0,
+                            caption: playhead.flatMap { segments.indices.contains($0) ? segments[$0].text : nil }
+                        )
+                        .id(ObjectIdentifier(movie))
+                        .frame(width: sideBySide ? min(600, geometry.size.width * 0.42) : nil,
+                               height: sideBySide ? nil : min(220, geometry.size.height * 0.4))
+                    }
+                    if segments.isEmpty && !viewModel.audioState.isTranscribing &&
+                        (viewModel.uiState.isSubtitleEditing || viewModel.transcriptionResult != nil) {
+                        ContentUnavailableView("No subtitles are ready.", systemImage: "captions.bubble")
+                    } else if viewModel.uiState.isSubtitleEditing {
+                        SubtitleEditor(
+                            viewModel: viewModel, playhead: playhead, follow: $follow,
+                            pendingTextFocus: $pendingTextFocus, edit: editCue
+                        )
+                    } else {
+                        TranscriptionCompletedView(
+                            viewModel: viewModel, currentIndex: playhead, followsPlayback: follow, edit: editCue
+                        )
+                    }
+                }
+                if reviewing {
+                    Divider()
+                    SubtitleReviewPanel(viewModel: viewModel, forExport: false, saveAfterReview: $saveAfterReview)
+                        .frame(width: wide ? 272 : nil, height: wide ? nil : min(196, geometry.size.height * 0.5))
+                }
+            }
+        }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
             TranscriptionModeHeader(viewModel: viewModel) {
@@ -86,6 +194,7 @@ struct TranscriptionView: View {
                 }
                 editCue((follow ? playhead : selected) ?? playhead ?? 0)
             } find: {
+                showFind = true
                 pendingTextFocus = nil
                 follow = false
                 if !viewModel.uiState.isSubtitleEditing { viewModel.beginSubtitleEditing() }
@@ -110,56 +219,13 @@ struct TranscriptionView: View {
             }
 
             if viewModel.uiState.isSubtitleEditing && !segments.isEmpty {
-                HStack(spacing: 8) {
-                    ControlGroup {
-                        cueStep(-1)
-                        cueStep(1)
-                    }
-                    .fixedSize()
-                    SubtitleSearchReplaceBar(viewModel: viewModel, searchFocused: $searchFocused)
-                    if viewModel.enableSpeakerDiarization || viewModel.hasSpeakerReviewContext {
-                        Button { showSpeakers.toggle() } label: {
-                            Label("Speakers", systemImage: "person.2")
-                                .labelStyle(.iconOnly)
-                        }
-                        .help("Speakers")
-                        .accessibilityIdentifier("speakerEditor.container")
-                        .popover(isPresented: $showSpeakers) {
-                            ScrollView { SpeakerNameEditorView(viewModel: viewModel) }
-                                .frame(width: 500, height: 280)
-                        }
-                    }
-                }
-                .padding(.horizontal, 16)
-                .padding(.bottom, 4)
+                editingToolbar
             }
 
-            GeometryReader { geometry in
-                let wide = geometry.size.width >= 760
-                let layout = wide ? AnyLayout(HStackLayout(spacing: 0)) : AnyLayout(VStackLayout(spacing: 0))
-                layout {
-                    if segments.isEmpty && !viewModel.audioState.isTranscribing &&
-                        (viewModel.uiState.isSubtitleEditing || viewModel.transcriptionResult != nil) {
-                        ContentUnavailableView("No subtitles are ready.", systemImage: "captions.bubble")
-                    } else if viewModel.uiState.isSubtitleEditing {
-                        SubtitleEditor(
-                            viewModel: viewModel, playhead: playhead, follow: $follow,
-                            pendingTextFocus: $pendingTextFocus, edit: editCue
-                        )
-                    } else {
-                        TranscriptionCompletedView(
-                            viewModel: viewModel, currentIndex: playhead, followsPlayback: follow, edit: editCue
-                        )
-                    }
-                    if viewModel.uiState.showSubtitleReview && !viewModel.uiState.subtitleReviewIsForExport {
-                        Divider()
-                        SubtitleReviewPanel(viewModel: viewModel, forExport: false, saveAfterReview: $saveAfterReview)
-                            .frame(width: wide ? 272 : nil, height: wide ? nil : min(196, geometry.size.height * 0.5))
-                    }
-                }
-            }
+            workspace
             if !viewModel.audioState.isTranscribing && !segments.isEmpty {
-                TranscriptionPlaybackBar(viewModel: viewModel, currentIndex: playhead, follow: $follow)
+                TranscriptionPlaybackBar(viewModel: viewModel, currentIndex: playhead, follow: $follow,
+                                         showMovie: $showMovie, reviewing: reviewing)
             }
 
             if let progress = viewModel.transcriptionProgress, viewModel.isTranscriptionProgressVisible {
@@ -198,6 +264,17 @@ struct TranscriptionView: View {
         }
         .onChange(of: viewModel.canPlayImportedAudio) { _, _ in
             updatePlayhead(viewModel.audioPlaybackState.currentPlayerTime)
+        }
+        .onChange(of: viewModel.uiState.isSubtitleEditing) { _, editing in
+            if !editing { showFind = false }
+        }
+        .sheet(isPresented: Binding(
+            get: { viewModel.cueRevision != nil },
+            set: { if !$0 { viewModel.cancelCueRevision() } }
+        )) {
+            if let revision = viewModel.cueRevision {
+                CueRevisionSheet(viewModel: viewModel, revision: revision)
+            }
         }
         .sheet(isPresented: exportPresented, onDismiss: {
             guard saveAfterReview else {
@@ -321,7 +398,7 @@ private struct SubtitleEditorRow: View {
                         viewModel: viewModel, index: index, text: segment.text,
                         pendingFocus: $pendingTextFocus, follow: $follow
                     )
-                    .frame(height: 52)
+                    .frame(height: segment.text.contains("\n") ? 72 : 52)
                     .padding(4)
                     .background(Color(nsColor: .textBackgroundColor), in: RoundedRectangle(cornerRadius: 4))
 
@@ -713,7 +790,7 @@ private struct SubtitleTimingFieldsView: View {
 private struct SubtitleSearchReplaceBar: View {
     @ObservedObject var viewModel: ContentViewModel
     let searchFocused: FocusState<Bool>.Binding
-    @State private var showDictionary = false
+    let close: () -> Void
 
     var body: some View {
         HStack(spacing: 8) {
@@ -765,14 +842,12 @@ private struct SubtitleSearchReplaceBar: View {
                 Label("Replace All", systemImage: "arrow.triangle.2.circlepath.circle").labelStyle(.iconOnly)
             }
             .help("Replace All")
-            Button { showDictionary = true } label: {
-                Label("Correction Dictionary", systemImage: "character.book.closed")
-                    .labelStyle(.iconOnly)
+            Button(action: close) {
+                Label("Close", systemImage: "xmark").labelStyle(.iconOnly)
             }
-            .help("Correction Dictionary")
-            .sheet(isPresented: $showDictionary) {
-                CaptionDictionaryView(viewModel: viewModel)
-            }
+            .help("Close")
+            .keyboardShortcut(.cancelAction)
+            .accessibilityIdentifier("transcription.closeFind")
         }
         .buttonStyle(.borderless)
         .controlSize(.small)

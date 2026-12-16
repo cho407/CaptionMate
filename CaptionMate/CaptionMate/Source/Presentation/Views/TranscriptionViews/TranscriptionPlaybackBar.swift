@@ -23,13 +23,18 @@ struct TranscriptionPlaybackBar: View {
 
     let currentIndex: Int?
     @Binding var follow: Bool
+    @Binding var showMovie: Bool
+    let reviewing: Bool
     @State private var reconnecting = false
 
-    init(viewModel: ContentViewModel, currentIndex: Int?, follow: Binding<Bool>) {
+    init(viewModel: ContentViewModel, currentIndex: Int?, follow: Binding<Bool>,
+         showMovie: Binding<Bool>, reviewing: Bool) {
         self.viewModel = viewModel
         playbackState = viewModel.audioPlaybackState
         self.currentIndex = currentIndex
         _follow = follow
+        _showMovie = showMovie
+        self.reviewing = reviewing
     }
 
     private var selectedIndex: Int? {
@@ -94,6 +99,7 @@ struct TranscriptionPlaybackBar: View {
                     .frame(width: 18)
                 }
                 .accessibilityIdentifier("transcription.playPauseButton")
+                .keyboardShortcut("p", modifiers: [.command, .option])
                 Button { viewModel.skipForward() } label: {
                     Label("Skip Forward 5 Seconds", systemImage: "goforward.5")
                         .labelStyle(.iconOnly)
@@ -115,6 +121,14 @@ struct TranscriptionPlaybackBar: View {
                 }
                 .toggleStyle(.button)
                 .help("Follow Playback")
+                if viewModel.previewMovie != nil && !reviewing {
+                    Toggle(isOn: $showMovie) {
+                        Label("Video Preview", systemImage: "video").labelStyle(.iconOnly)
+                    }
+                    .toggleStyle(.button)
+                    .help("Video Preview")
+                    .accessibilityIdentifier("transcription.toggleVideo")
+                }
                 Slider(
                     value: Binding(
                         get: { min(playbackState.currentPlayerTime, max(0, viewModel.audioState.totalDuration)) },
@@ -169,6 +183,9 @@ struct TranscriptionPlaybackBar: View {
 
     private func timeText(_ seconds: Double) -> String {
         let seconds = Int(max(0, seconds.isFinite ? seconds : 0))
+        if seconds >= 3600 {
+            return String(format: "%02d:%02d:%02d", seconds / 3600, seconds / 60 % 60, seconds % 60)
+        }
         return String(format: "%02d:%02d", seconds / 60, seconds % 60)
     }
 }

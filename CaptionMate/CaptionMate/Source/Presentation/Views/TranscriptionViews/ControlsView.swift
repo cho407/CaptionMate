@@ -63,14 +63,34 @@ struct ControlsView: View {
                 .padding(.vertical, 8)
 
             let setup = viewModel.setupModel
-            if let setup {
+            if let download = viewModel.setupDownload {
+                HStack(spacing: 8) {
+                    Text(verbatim: modelState.familyName(for: download))
+                        .lineLimit(1)
+                    if modelState.isQueued(model: download) {
+                        Text("Queued for download")
+                    } else {
+                        ProgressView(value: Double(modelState.downloadProgressValue(for: download)))
+                            .progressViewStyle(.linear)
+                            .frame(maxWidth: 220)
+                        Text(verbatim: modelState.formattedDownloadProgress(for: download))
+                            .monospacedDigit()
+                    }
+                    Button("Cancel") { viewModel.cancelDownload(download) }
+                        .disabled(modelState.isCancelling(model: download))
+                        .accessibilityIdentifier("transcription.cancelSetupDownload")
+                }
+                .font(.callout)
+                .frame(maxWidth: .infinity, alignment: .trailing)
+                .accessibilityIdentifier("transcription.setupProgress")
+            } else if let setup {
                 HStack(spacing: 6) {
                     if modelState.localModels.isEmpty {
                         Text("Recommended model")
                         Text(verbatim: modelState.downloadSummary(for: setup))
                             .layoutPriority(1)
                     } else {
-                        Text(verbatim: modelState.displayName(for: setup))
+                        Text(verbatim: modelState.familyName(for: setup))
                     }
                 }
                 .font(.callout)
@@ -99,7 +119,8 @@ struct ControlsView: View {
                 Group {
                     if let setup {
                         let installed = modelState.localModels.contains(setup)
-                        Button(installed ? LocalizedStringKey("Load Model") : "Download Model") {
+                        let retry = modelState.downloadErrors[setup] != nil
+                        Button(installed ? LocalizedStringKey("Load Model") : (retry ? "Retry Download" : "Download Model")) {
                             // A stale local choice must never become an unconfirmed download.
                             guard viewModel.setupModel == setup, installed == modelState.localModels.contains(setup) else { return }
                             viewModel.selectModel(setup)
@@ -114,6 +135,7 @@ struct ControlsView: View {
                             }
                         }
                         .disabled(startHint != nil)
+                        .keyboardShortcut(.return, modifiers: [.command])
                         .accessibilityIdentifier("Start Transcription")
                     }
                 }

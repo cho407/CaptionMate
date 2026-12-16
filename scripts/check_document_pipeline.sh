@@ -18,7 +18,7 @@ xcrun swiftc "${flags[@]}" -I "$work" -L "$work" -lCaptionMateKit \
     "$src/Data/Models/"{StateModels,DownloadError}.swift \
     "$src/Data/Services/"{AdditionalResultWriter,CaptionMateSidecarService,CaptionMateProjectStore,ExportService}.swift \
     "$src/Data/Services/"{SubtitleQuickFixPlan,FileTypeService,SpeakerDiarizationService,SubtitleImport}.swift \
-    "$src/Data/Services/"{ModelCatalogService,SpeakerDiarizationModelStore,NanoModelStore,NanoModelFiles}.swift \
+    "$src/Data/Services/"{ModelCatalogService,ModelInstallation,SpeakerDiarizationModelStore,NanoModelStore,NanoModelFiles}.swift \
     "$src/Presentation/ViewModels/SubtitleExportPlan.swift" \
     "$app/Configuration/Extensions/"{Ex+TimeFormatter,Ex+UTType}.swift \
     scripts/CheckDocumentPipeline.swift -o "$work/CheckDocumentPipeline"

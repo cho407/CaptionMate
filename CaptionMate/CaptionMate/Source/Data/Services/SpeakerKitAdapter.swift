@@ -9,7 +9,7 @@ struct SpeakerDiarizationService: Sendable {
     static func download(to stagingDownloadBase: URL, progress: @escaping @Sendable (Progress) -> Void) async throws -> String {
         let config = PyannoteConfig(
             downloadBase: stagingDownloadBase.path,
-            modelRepo: SpeakerDiarizationModelStore.repoName,
+            modelRepo: SpeakerDiarizationModelStore.repoName, modelToken: "",
             download: true,
             useBackgroundDownloadSession: false,
             downloadRevision: SpeakerDiarizationModelStore.downloadRevision,
@@ -35,8 +35,11 @@ struct SpeakerDiarizationService: Sendable {
         progressHandler: (@Sendable (Progress) -> Void)? = nil
     ) async throws -> [SpeakerTimelineSegment] {
         try Task.checkCancellation()
+        guard !audioSamples.isEmpty else { return [] }
+        let duration = Float(audioSamples.count) / Float(AudioWindowReader.sampleRate)
         let fileSnapshot = SpeakerDiarizationModelStore.fileSnapshot(for: modelRootURL)
         let report = SpeakerDiarizationModelStore.validationReport(for: modelRootURL)
+        try Task.checkCancellation()
         guard report.isValid else {
             throw SpeakerDiarizationServiceError.modelUnavailable(SpeakerDiarizationModelFailure(
                 rootURL: modelRootURL,
@@ -46,7 +49,7 @@ struct SpeakerDiarizationService: Sendable {
         }
 
         let config = PyannoteConfig(
-            modelRepo: SpeakerDiarizationModelStore.repoName,
+            modelRepo: SpeakerDiarizationModelStore.repoName, modelToken: "",
             modelFolder: modelRootURL.path,
             download: false,
             load: false,
@@ -62,7 +65,11 @@ struct SpeakerDiarizationService: Sendable {
         do {
             let speakerKit = try await SpeakerKit(config)
             loadedSpeakerKit = speakerKit
-            let result = try await speakerKit.diarize(
+            try Task.checkCancellation()
+            // Keep one recording-wide clustering pass. Independent calls reset speaker
+            // IDs, and the pinned backend restarts window offsets for each seek clip.
+            // Drop the frame matrix and centroids before unloading and mapping.
+            let segments = try await speakerKit.diarize(
                 audioArray: audioSamples,
                 options: PyannoteDiarizationOptions(
                     numberOfSpeakers: expectedSpeakerCount,
@@ -70,21 +77,22 @@ struct SpeakerDiarizationService: Sendable {
                     useExclusiveReconciliation: false
                 ),
                 progressCallback: progressHandler
-            )
+            ).segments
             await speakerKit.unloadModels()
             loadedSpeakerKit = nil
             try Task.checkCancellation()
-            return result.segments.compactMap { segment in
+            var timeline: [SpeakerTimelineSegment] = []
+            timeline.reserveCapacity(segments.count)
+            for segment in segments {
+                try Task.checkCancellation()
                 guard let speakerID = segment.speaker.speakerId,
-                      segment.endTime > segment.startTime else {
-                    return nil
-                }
-                return SpeakerTimelineSegment(
-                    speakerID: speakerID,
-                    start: segment.startTime,
-                    end: segment.endTime
-                )
+                      segment.startTime >= 0, segment.endTime.isFinite else { continue }
+                // The last analysis window can contain padding beyond the recording.
+                let end = min(segment.endTime, duration)
+                guard end > segment.startTime else { continue }
+                timeline.append(SpeakerTimelineSegment(speakerID: speakerID, start: segment.startTime, end: end))
             }
+            return timeline
         } catch {
             await loadedSpeakerKit?.unloadModels()
             throw Self.diagnosedError(error, modelRootURL: modelRootURL)

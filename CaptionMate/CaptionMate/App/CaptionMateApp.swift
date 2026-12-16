@@ -39,13 +39,15 @@ struct CaptionMateApp: App {
                 .frame(minWidth: 1000, minHeight: 700)
                 .background(ProjectWindowCloseGuard(closeGuard: projectCloseGuard))
                 .environment(\.locale, Locale(identifier: contentViewModel.appLanguage))
+                .environment(\.layoutDirection, contentViewModel.appLanguage == "ar" ? .rightToLeft : .leftToRight)
                 .preferredColorScheme(contentViewModel.appTheme.colorScheme)
                 .onAppear {
-                    projectCloseGuard.confirmDiscardingChanges = { [weak contentViewModel] in
-                        contentViewModel?.confirmDiscardingUnsavedChanges() ?? true
+                    let model = contentViewModel
+                    projectCloseGuard.confirmDiscardingChanges = { [weak model] in
+                        model?.confirmDiscardingUnsavedChanges() ?? true
                     }
-                    projectCloseGuard.prepareForTermination = { [weak contentViewModel] in
-                        contentViewModel?.prepareForClose()
+                    projectCloseGuard.prepareForTermination = { [weak model] in
+                        model?.prepareForClose()
                     }
                     stabilizeWindowForUITestingIfNeeded()
                 }
@@ -98,13 +100,13 @@ struct CaptionMateApp: App {
                 Button(localizedMenuBarText("Volume Up")) {
                     contentViewModel.setVolume(min(1.0, contentViewModel.audioVolume + 0.05))
                 }
-                .keyboardShortcut(.upArrow, modifiers: [])
+                .keyboardShortcut(.upArrow, modifiers: [.control, .command])
                 .disabled(contentViewModel.audioVolume == 1.0)
 
                 Button(localizedMenuBarText("Volume Down")) {
                     contentViewModel.setVolume(max(0.0, contentViewModel.audioVolume - 0.05))
                 }
-                .keyboardShortcut(.downArrow, modifiers: [])
+                .keyboardShortcut(.downArrow, modifiers: [.control, .command])
                 .disabled(contentViewModel.audioVolume == 0.0)
             }
 

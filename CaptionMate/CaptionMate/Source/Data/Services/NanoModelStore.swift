@@ -1,6 +1,5 @@
 // Copyright 2026 Harrison Cho. Licensed under the Apache License, Version 2.0.
 
-import CryptoKit
 import Foundation
 
 enum NanoModelStore {
@@ -10,82 +9,34 @@ enum NanoModelStore {
     static let bytes = artifacts.reduce(Int64(0)) { $0 + $1.bytes }
     private static let repository = "https://huggingface.co/symphonics/cohere-transcribe-2.0-nano-CoreML"
 
-    struct Artifact: Sendable {
-        let path: String
-        let bytes: Int64
-        let sha256: String
-
-        func isPresent(at url: URL) -> Bool {
-            guard let info = try? url.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else { return false }
-            return info.isRegularFile == true && info.fileSize == Int(bytes)
-        }
-
-        func verify(_ url: URL) throws {
-            guard isPresent(at: url) else { throw CocoaError(.fileReadCorruptFile) }
-            let input = try FileHandle(forReadingFrom: url)
-            defer { try? input.close() }
-            var hash = SHA256()
-            while let data = try input.read(upToCount: 1024 * 1024), !data.isEmpty {
-                try Task.checkCancellation()
-                hash.update(data: data)
-            }
-            guard hash.finalize().map({ String(format: "%02x", $0) }).joined() == sha256 else {
-                throw CocoaError(.fileReadCorruptFile)
-            }
-        }
-    }
-
     static func isInstalled(at folder: URL) -> Bool {
-        artifacts.allSatisfy { $0.isPresent(at: folder.appendingPathComponent($0.path)) }
+        artifacts.allSatisfy { file in
+            guard let url = ModelCatalogService.modelFile(at: folder, path: file.path) else { return false }
+            return file.isPresent(at: url)
+        }
     }
 
     static func verify(at folder: URL) throws {
-        for artifact in artifacts { try artifact.verify(folder.appendingPathComponent(artifact.path)) }
-    }
-
-    private final class Transfer: NSObject, URLSessionTaskDelegate {
-        let progress: Progress
-        let bytes: Int64
-
-        init(progress: Progress, bytes: Int64) {
-            self.progress = progress
-            self.bytes = bytes
-        }
-
-        func urlSession(_ session: URLSession, didCreateTask task: URLSessionTask) {
-            progress.addChild(task.progress, withPendingUnitCount: bytes)
+        for artifact in artifacts {
+            try Task.checkCancellation()
+            guard let url = ModelCatalogService.modelFile(at: folder, path: artifact.path) else {
+                throw CocoaError(.fileReadCorruptFile)
+            }
+            try artifact.verify(url)
         }
     }
 
     static func download(to folder: URL, report: @escaping @Sendable (Progress) -> Void) async throws -> URL {
         let manager = FileManager.default
-        let staging = folder.deletingLastPathComponent().appendingPathComponent(".nano-\(UUID().uuidString)")
-        try manager.createDirectory(at: staging, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        defer { try? manager.removeItem(at: staging) }
+        try Task.checkCancellation()
+        try manager.createDirectory(at: folder, withIntermediateDirectories: false)
         let progress = Progress(totalUnitCount: bytes)
         let observation = progress.observe(\.fractionCompleted, options: [.initial, .new]) { progress, _ in
             report(progress)
         }
         defer { observation.invalidate() }
         let root = URL(string: "\(repository)/resolve/\(revision)/")!
-        for file in artifacts {
-            try Task.checkCancellation()
-            let target = staging.appendingPathComponent(file.path)
-            try manager.createDirectory(at: target.deletingLastPathComponent(), withIntermediateDirectories: true)
-            let (local, response) = try await URLSession.shared.download(
-                from: root.appendingPathComponent(file.path), delegate: Transfer(progress: progress, bytes: file.bytes)
-            )
-            defer { try? manager.removeItem(at: local) }
-            guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-            try file.verify(local)
-            try manager.moveItem(at: local, to: target)
-        }
-        try Task.checkCancellation()
-        if manager.fileExists(atPath: folder.path) {
-            _ = try manager.replaceItemAt(folder, withItemAt: staging)
-        } else {
-            try manager.moveItem(at: staging, to: folder)
-        }
+        try await ModelInstallation.download(artifacts, from: root, to: folder, progress: progress)
         return folder
     }
 }

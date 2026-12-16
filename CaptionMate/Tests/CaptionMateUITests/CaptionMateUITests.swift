@@ -252,7 +252,12 @@ final class InteractionTests: XCTestCase {
         let settingsSheet = app.element("settings.sheet")
         XCTAssertTrue(settingsSheet.waitForExistence(timeout: 5.0))
         app.element("settings.advancedDisclosure").click()
-        XCTAssertTrue(app.sliders.firstMatch.waitForExistence(timeout: 3.0))
+        let timing = app.element("settings.wordTiming")
+        XCTAssertTrue(timing.waitForExistence(timeout: 3.0))
+        let sliders = app.sheets.firstMatch.sliders
+        XCTAssertFalse(sliders.firstMatch.exists)
+        app.element("settings.performanceDisclosure").click()
+        XCTAssertTrue(sliders.firstMatch.waitForExistence(timeout: 3.0))
 
         let attachment = XCTAttachment(screenshot: app.windows.firstMatch.screenshot())
         attachment.name = "Advanced settings expanded"

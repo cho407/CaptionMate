@@ -25,7 +25,7 @@ import SwiftUI
 
 struct TranscriptionControlView: View {
     @ObservedObject var viewModel: ContentViewModel
-    let disableColor: Color = .brightGray
+
     @State private var showDiagnostics = false
     var body: some View {
         VStack {
@@ -51,32 +51,36 @@ struct TranscriptionControlView: View {
                         viewModel.resetState()
                     }
                 } label: {
-                    Text("Back")
-                        .font(.headline)
-                        .foregroundStyle(viewModel.audioState.isTranscribing ? disableColor : .red)
-                        .padding(.vertical, 8)
-                        .padding(.horizontal, 16)
+                    Label("Back", systemImage: "chevron.backward")
                 }
                 .lineLimit(1)
-                .disabled(viewModel.audioState.isTranscribing)
+                .buttonStyle(.borderless)
+                .disabled(viewModel.audioState.isTranscribing || viewModel.isTranscriptionBusy || viewModel.isExporting)
                 .accessibilityIdentifier("transcription.backButton")
 
-                Button {
-                    showDiagnostics.toggle()
-                } label: {
-                    Label("Decoder Diagnostics", systemImage: "speedometer").labelStyle(.iconOnly)
+                if viewModel.transcriptionState.currentEncodingLoops > 0 {
+                    Button {
+                        showDiagnostics.toggle()
+                    } label: {
+                        Label("Decoder Diagnostics", systemImage: "speedometer").labelStyle(.iconOnly)
+                    }
+                    .help("Decoder Diagnostics")
+                    .buttonStyle(.borderless)
                 }
-                .help("Decoder Diagnostics")
-                .buttonStyle(.borderless)
 
                 Spacer()
 
                 Button {
                     Task { await viewModel.exportTranscription(skipQualityReview: false) }
                 } label: {
-                    Label("Output preview", systemImage: "doc.text.magnifyingglass")
+                    let label = Label("Output preview", systemImage: "doc.text.magnifyingglass")
+                    ViewThatFits(in: .horizontal) {
+                        label.fixedSize()
+                        label.labelStyle(.iconOnly)
+                    }
                 }
                 .disabled(!viewModel.canExportTranscription)
+                .help("Output preview")
                 .accessibilityIdentifier("transcription.exportPreviewButton")
 
                 Button {
@@ -97,6 +101,7 @@ struct TranscriptionControlView: View {
                 .environment(\.locale, .init(identifier: viewModel.appLanguage))
                 .disabled(!viewModel.canExportTranscription)
                 .accessibilityIdentifier("transcription.exportButton")
+                .layoutPriority(1)
                 .buttonStyle(.borderedProminent)
             }
             LocalProcessingNotice(viewModel: viewModel)

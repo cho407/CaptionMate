@@ -77,22 +77,52 @@ enum ModelCatalogService {
         let lfs: LFSMetadata?
     }
 
+    static let whisperRepository = "argmaxinc/whisperkit-coreml"
     private static let remoteSizeCacheMaxAge: TimeInterval = 60 * 60 * 24
-    static let maxRemoteTreeResponseBytes: Int64 = 8 * 1024 * 1024
+    static let maxRemoteTreeResponseBytes: Int64 = 512 * 1024
+    // Keep untrusted byte counts out of the disk reservations and weighted progress arithmetic.
+    static let maxModelBytes: Int64 = 16 * 1024 * 1024 * 1024
+
+    private static let invalidVariantCharacters = CharacterSet(
+        charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-"
+    ).inverted
+
+    static func isWhisperVariant(_ model: String) -> Bool {
+        model.utf8.count <= 128 && !model.contains("..") && !model.hasSuffix(".") && !model.hasSuffix("-") &&
+            (model.hasPrefix("openai_whisper-") || model.hasPrefix("distil-whisper_distil-")) &&
+            model.rangeOfCharacter(from: invalidVariantCharacters) == nil
+    }
+
+    static func mergedModelList(localModels: [String], remoteModels: [String]) -> [String] {
+        var seen = Set<String>()
+        var models = localModels.filter { seen.insert($0).inserted }
+        #if arch(arm64)
+        if seen.insert(NanoModelStore.id).inserted { models.append(NanoModelStore.id) }
+        #endif
+        for name in remoteModels where isWhisperVariant(name) && seen.insert(name).inserted {
+            models.append(name)
+        }
+        return models
+    }
 
     static func localModelDirectoryURL(
         modelStorage: String,
         fileManager: FileManager = .default
     ) -> URL? {
-        fileManager.urls(for: .documentDirectory, in: .userDomainMask)
-            .first?
-            .appendingPathComponent(modelStorage, isDirectory: true)
+        guard var directory = fileManager.urls(for: .documentDirectory, in: .userDomainMask).first else { return nil }
+        for component in modelStorage.components(separatedBy: "/") {
+            guard isSafeModelFolderName(component) else { return nil }
+            directory.appendPathComponent(component, isDirectory: true)
+            guard isDirectory(directory, allowMissing: true, fileManager: fileManager) else { return nil }
+        }
+        return directory
     }
 
     static func loadLocalModelFolders(
         modelStorage: String,
         fileManager: FileManager = .default
     ) throws -> (directoryURL: URL, folders: [LocalModelFolderInfo]) {
+        try Task.checkCancellation()
         guard let directoryURL = localModelDirectoryURL(
             modelStorage: modelStorage,
             fileManager: fileManager
@@ -117,8 +147,10 @@ enum ModelCatalogService {
         }
         .sorted { $0.lastPathComponent.localizedStandardCompare($1.lastPathComponent) == .orderedAscending }
 
-        let folders: [LocalModelFolderInfo] = folderURLs.compactMap { url in
-            guard hasModelComponents(at: url, fileManager: fileManager) else { return nil }
+        let folders: [LocalModelFolderInfo] = try folderURLs.compactMap { url in
+            try Task.checkCancellation()
+            guard isSafeModelFolderName(url.lastPathComponent),
+                  hasModelComponents(at: url, fileManager: fileManager) else { return nil }
             let size = folderSize(url: url, fileManager: fileManager)
 
             return LocalModelFolderInfo(
@@ -130,24 +162,46 @@ enum ModelCatalogService {
         return (directoryURL, folders)
     }
 
+    // attributesOfItem inspects the link itself, including a broken link. Never walk
+    // through a model-supplied directory link to discover, load or replace files.
+    static func isDirectory(_ url: URL, allowMissing: Bool = false, fileManager: FileManager = .default) -> Bool {
+        do {
+            return try fileManager.attributesOfItem(atPath: url.path)[.type] as? FileAttributeType == .typeDirectory
+        } catch let error as CocoaError where error.code == .fileReadNoSuchFile {
+            return allowMissing
+        } catch {
+            return false
+        }
+    }
+
+    static func modelFile(at folder: URL, path: String, fileManager: FileManager = .default) -> URL? {
+        var url = folder
+        for component in path.split(separator: "/", omittingEmptySubsequences: false) {
+            guard !component.isEmpty, component != ".", component != "..",
+                  isDirectory(url, fileManager: fileManager) else { return nil }
+            url.appendPathComponent(String(component), isDirectory: false)
+        }
+        return url
+    }
+
     // A stopped download can leave configuration files and empty model bundles.
     // Check the runtime inputs without compiling or mapping weights during discovery.
     static func hasModelComponents(at folder: URL, fileManager: FileManager = .default) -> Bool {
         if folder.lastPathComponent == NanoModelStore.id { return NanoModelStore.isInstalled(at: folder) }
-        func nonempty(_ file: URL) -> Bool {
-            guard let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]) else { return false }
-            return values.isRegularFile == true && (values.fileSize ?? 0) > 0
+        func nonempty(_ path: String) -> Bool {
+            guard let file = modelFile(at: folder, path: path, fileManager: fileManager),
+                  let values = try? file.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true, let size = values.fileSize else { return false }
+            return size > 0 && size <= maxModelBytes
         }
         for name in ["MelSpectrogram", "AudioEncoder", "TextDecoder"] {
-            let bundle = folder.appendingPathComponent("\(name).mlmodelc")
-            if fileManager.fileExists(atPath: bundle.path) {
-                guard nonempty(bundle.appendingPathComponent("coremldata.bin")),
-                      nonempty(bundle.appendingPathComponent("model.mil")),
-                      nonempty(bundle.appendingPathComponent("weights/weight.bin")) else { return false }
+            let bundle = "\(name).mlmodelc"
+            if fileManager.fileExists(atPath: folder.appendingPathComponent(bundle).path) {
+                guard nonempty("\(bundle)/coremldata.bin"), nonempty("\(bundle)/model.mil"),
+                      nonempty("\(bundle)/weights/weight.bin") else { return false }
             } else {
                 // Match the SDK's fallback for unpackaged Core ML sources.
-                let source = folder.appendingPathComponent("\(name).mlpackage/Data/com.apple.CoreML/model.mlmodel")
-                guard nonempty(source) else { return false }
+                guard nonempty("\(name).mlpackage/Data/com.apple.CoreML/model.mlmodel") else { return false }
             }
         }
         return true
@@ -169,7 +223,8 @@ enum ModelCatalogService {
     }
 
     static func modelFolderURL(for model: String, in localModelPath: String) throws -> URL {
-        guard isSafeModelFolderName(model) else {
+        guard localModelPath.hasPrefix("/"), !localModelPath.split(separator: "/").contains(".."),
+              isSafeModelFolderName(model) else {
             throw ModelCatalogServiceError.unsafeModelName(model)
         }
 
@@ -179,7 +234,8 @@ enum ModelCatalogService {
             .appendingPathComponent(model, isDirectory: true)
             .standardizedFileURL
 
-        guard folderURL.deletingLastPathComponent().standardizedFileURL == rootURL else {
+        guard rootURL.path != "/", folderURL.deletingLastPathComponent().standardizedFileURL == rootURL,
+              isDirectory(rootURL, allowMissing: true), isDirectory(folderURL, allowMissing: true) else {
             throw ModelCatalogServiceError.unsafeModelName(model)
         }
 
@@ -197,6 +253,7 @@ enum ModelCatalogService {
 
         var totalSize: Int64 = 0
         for case let fileURL as URL in enumerator {
+            if Task.isCancelled { break }
             let values = try? fileURL.resourceValues(forKeys: [
                 .isDirectoryKey,
                 .fileAllocatedSizeKey,
@@ -242,16 +299,16 @@ enum ModelCatalogService {
         }
 
         if let cache = try? JSONDecoder().decode(RemoteSizeCache.self, from: data) {
-            guard Date().timeIntervalSince(cache.updatedAt) <= remoteSizeCacheMaxAge else {
-                return [:]
-            }
-            return cache.sizes
+            guard (0...remoteSizeCacheMaxAge).contains(Date().timeIntervalSince(cache.updatedAt)) else { return [:] }
+            return validRemoteSizes(cache.sizes)
         }
 
-        guard let sizes = try? JSONDecoder().decode([String: Int64].self, from: data) else {
-            return [:]
-        }
-        return sizes
+        guard let sizes = try? JSONDecoder().decode([String: Int64].self, from: data) else { return [:] }
+        return validRemoteSizes(sizes)
+    }
+
+    private static func validRemoteSizes(_ sizes: [String: Int64]) -> [String: Int64] {
+        sizes.filter { isWhisperVariant($0.key) && (1...maxModelBytes).contains($0.value) }
     }
 
     static func saveCachedRemoteSizes(
@@ -259,39 +316,76 @@ enum ModelCatalogService {
         repoName: String,
         userDefaults: UserDefaults = .standard
     ) {
-        let cache = RemoteSizeCache(updatedAt: Date(), sizes: sizes)
+        let cache = RemoteSizeCache(updatedAt: Date(), sizes: validRemoteSizes(sizes))
         guard let data = try? JSONEncoder().encode(cache) else { return }
         userDefaults.set(data, forKey: remoteSizeCacheKey(repoName: repoName))
+    }
+
+    private static let catalogSession: URLSession = {
+        let configuration = URLSessionConfiguration.ephemeral
+        configuration.urlCredentialStorage = nil
+        configuration.httpCookieStorage = nil
+        configuration.urlCache = nil
+        configuration.timeoutIntervalForRequest = 10
+        configuration.timeoutIntervalForResource = 20
+        configuration.httpMaximumConnectionsPerHost = 3
+        return URLSession(configuration: configuration)
+    }()
+
+    private final class CatalogRedirects: NSObject, URLSessionTaskDelegate {
+        static let shared = CatalogRedirects()
+
+        func urlSession(_ session: URLSession, task: URLSessionTask,
+                        willPerformHTTPRedirection response: HTTPURLResponse,
+                        newRequest request: URLRequest) async -> URLRequest? {
+            guard let url = request.url, url.scheme == "https", url.host == "huggingface.co",
+                  url.port == nil, url.user == nil, url.password == nil else { return nil }
+            return request
+        }
+    }
+
+    // Both Content-Length and the decoded body are untrusted. Stop the transfer,
+    // not just the JSON decoder, even on chunked and compressed responses.
+    private static func catalogData(from url: URL, limit: Int64, session: URLSession) async throws -> Data {
+        try Task.checkCancellation()
+        let (bytes, response) = try await session.bytes(from: url, delegate: CatalogRedirects.shared)
+        defer { bytes.task.cancel() }
+        guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+        guard response.expectedContentLength <= limit else { throw URLError(.dataLengthExceedsMaximum) }
+
+        var data = Data(capacity: Int(max(0, response.expectedContentLength)))
+        for try await byte in bytes {
+            guard data.count < limit else { throw URLError(.dataLengthExceedsMaximum) }
+            data.append(byte)
+        }
+        try Task.checkCancellation()
+        return data
+    }
+
+    static func remoteConfiguration(session: URLSession = catalogSession) async throws -> Data {
+        let url = URL(string: "https://huggingface.co/\(whisperRepository)/resolve/main/config.json")!
+        return try await catalogData(from: url, limit: 128 * 1024, session: session)
     }
 
     static func remoteFolderSize(
         repoName: String,
         model: String,
-        session: URLSession = .shared
+        session: URLSession = catalogSession
     ) async throws -> Int64 {
-        guard let encodedModel = model.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed),
-              let url = URL(string: "https://huggingface.co/api/models/\(repoName)/tree/main/\(encodedModel)?recursive=true") else {
+        guard repoName == whisperRepository, isWhisperVariant(model),
+              let url = URL(string: "https://huggingface.co/api/models/\(repoName)/tree/main/\(model)?recursive=true") else {
             throw URLError(.badURL)
         }
-
-        let (data, response) = try await session.data(from: url)
-        if let httpResponse = response as? HTTPURLResponse,
-           !(200 ..< 300).contains(httpResponse.statusCode) {
-            throw URLError(.badServerResponse)
-        }
-        if let httpResponse = response as? HTTPURLResponse,
-           httpResponse.expectedContentLength > maxRemoteTreeResponseBytes {
-            throw URLError(.dataLengthExceedsMaximum)
-        }
-        guard data.count <= maxRemoteTreeResponseBytes else {
-            throw URLError(.dataLengthExceedsMaximum)
-        }
-
+        let data = try await catalogData(from: url, limit: maxRemoteTreeResponseBytes, session: session)
         let entries = try JSONDecoder().decode([HuggingFaceTreeEntry].self, from: data)
-        return entries.reduce(Int64(0)) { total, entry in
-            guard entry.type != "directory" else { return total }
-            return total + (entry.lfs?.size ?? entry.size ?? 0)
+        var total: Int64 = 0
+        for entry in entries where entry.type != "directory" {
+            guard entry.type == "file", let size = entry.lfs?.size ?? entry.size,
+                  size >= 0, size <= maxModelBytes - total else { throw URLError(.cannotParseResponse) }
+            total += size
         }
+        guard total > 0 else { throw URLError(.cannotParseResponse) }
+        return total
     }
 
     static func fetchRemoteFolderSizes(
@@ -303,19 +397,20 @@ enum ModelCatalogService {
         },
         onResult: @escaping @Sendable (_ model: String, _ result: Result<Int64, Error>) async -> Void
     ) async {
-        guard !models.isEmpty else { return }
+        guard !Task.isCancelled, !models.isEmpty else { return }
 
-        let requestLimit = max(maxConcurrentRequests, 1)
+        let requestLimit = min(max(maxConcurrentRequests, 1), 3)
         await withTaskGroup(of: (String, Result<Int64, Error>).self) { group in
             var nextIndex = 0
 
             func enqueueNextModel() {
-                guard nextIndex < models.count else { return }
+                guard nextIndex < models.count, !Task.isCancelled else { return }
 
                 let model = models[nextIndex]
                 nextIndex += 1
                 group.addTask {
                     do {
+                        try Task.checkCancellation()
                         let size = try await fetchSize(repoName, model)
                         return (model, .success(size))
                     } catch {
@@ -329,32 +424,24 @@ enum ModelCatalogService {
             }
 
             while let (model, result) = await group.next() {
+                guard !Task.isCancelled else { break }
                 await onResult(model, result)
-                if Task.isCancelled {
-                    group.cancelAll()
-                    continue
+                if case let .failure(error as URLError) = result, error.code == .notConnectedToInternet {
+                    break
                 }
                 enqueueNextModel()
             }
+            group.cancelAll()
         }
     }
 
     private static func sizeEncodedInModelName(_ model: String) -> Int64? {
-        guard let regex = try? NSRegularExpression(pattern: #"_(\d+)(MB|GB)$"#) else {
-            return nil
-        }
-
-        let range = NSRange(model.startIndex ..< model.endIndex, in: model)
-        guard let match = regex.firstMatch(in: model, range: range),
-              match.numberOfRanges == 3,
-              let valueRange = Range(match.range(at: 1), in: model),
-              let unitRange = Range(match.range(at: 2), in: model),
-              let value = Int64(model[valueRange]) else {
-            return nil
-        }
-
-        let unit = String(model[unitRange])
-        return unit == "GB" ? value * 1_000_000_000 : value * 1_000_000
+        guard let separator = model.lastIndex(of: "_"),
+              model.hasSuffix("GB") || model.hasSuffix("MB") else { return nil }
+        let multiplier: Int64 = model.hasSuffix("GB") ? 1_000_000_000 : 1_000_000
+        let digits = model[model.index(after: separator)...].dropLast(2)
+        guard let value = Int64(digits), value > 0, value <= maxModelBytes / multiplier else { return nil }
+        return value * multiplier
     }
 
     private static func remoteSizeCacheKey(repoName: String) -> String {
@@ -362,10 +449,8 @@ enum ModelCatalogService {
     }
 
     private static func isSafeModelFolderName(_ model: String) -> Bool {
-        guard !model.isEmpty,
-              model == model.trimmingCharacters(in: .whitespacesAndNewlines),
-              model != ".",
-              model != ".." else {
+        guard !model.isEmpty, !model.hasPrefix("."), model.utf8.count <= 255,
+              model == model.trimmingCharacters(in: .whitespacesAndNewlines) else {
             return false
         }
 
