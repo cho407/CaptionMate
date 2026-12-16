@@ -1,0 +1,24 @@
+CaptionMate includes modified Swift sample code from
+https://huggingface.co/symphonics/cohere-transcribe-2.0-nano-CoreML/tree/32110f559cde74a6cca6f8337c1e820547911cd1
+The model weights are installed separately. Changes include a single-window
+actor, CPU decoder, cancellation, tensor handling and transcript assembly.
+Modifications copyright 2026 Harrison Cho. Apache License 2.0.
+
+Original notice:
+
+Cohere Transcribe 2.0 Nano — Core ML
+Copyright 2026 Symphonics (Core ML conversion and Swift sample code)
+
+This product contains model weights derived from:
+
+  cohere-transcribe-2.0-nano
+  https://huggingface.co/CohereLabs/cohere-transcribe-2.0-nano
+  Copyright Cohere. Licensed under the Apache License, Version 2.0.
+
+Modifications: the original PyTorch weights were converted to Core ML
+(FP16 for the encoder, cross K/V and decoder; FP32 for the boundary head), the decoder was split into a stateful
+single-step model, and tokenizer / feature-extraction assets were exported
+to JSON and raw binary files for use without Python.
+
+This is an unofficial conversion and is not affiliated with or endorsed by
+Cohere.

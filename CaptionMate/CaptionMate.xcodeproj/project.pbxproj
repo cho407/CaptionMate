@@ -45,6 +45,7 @@
 				CaptionMateTests/CaptionWorkspaceTests.swift,
 				CaptionMateTests/ExportTests.swift,
 				CaptionMateTests/MediaTests.swift,
+				CaptionMateTests/NanoEngineTests.swift,
 				CaptionMateTests/QuickFixTests.swift,
 				CaptionMateTests/RecoveryTests.swift,
 				CaptionMateUITests/CaptionMateUITests.swift,
@@ -69,6 +70,7 @@
 				CaptionMateTests/CaptionWorkspaceTests.swift,
 				CaptionMateTests/ExportTests.swift,
 				CaptionMateTests/MediaTests.swift,
+				CaptionMateTests/NanoEngineTests.swift,
 				CaptionMateTests/QuickFixTests.swift,
 				CaptionMateTests/RecoveryTests.swift,
 			);
