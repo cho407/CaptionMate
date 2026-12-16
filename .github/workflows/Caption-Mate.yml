@@ -25,6 +25,9 @@ jobs:
           swift --version
           echo "Xcode and Swift versions verified"
 
+      - name: Check document editing and exports without speech SDKs
+        run: bash scripts/check_document_pipeline.sh
+
       - name: Clear DerivedData
         run: |
           rm -rf ~/Library/Developer/Xcode/DerivedData
